@@ -1,0 +1,24 @@
+{
+  "name": "wxclaw",
+  "version": "0.1.0",
+  "description": "Shared WeChat ClawBot (iLink 3.0) daemon and unified multi-agent CLI",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "wxclaw": "./src/cli/index.ts"
+  },
+  "scripts": {
+    "daemon": "bun run src/cli/index.ts daemon",
+    "cli": "bun run src/cli/index.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "@types/qrcode": "^1.5.5",
+    "typescript": "^5.8.2"
+  }
+}

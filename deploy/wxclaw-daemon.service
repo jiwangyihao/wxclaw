@@ -1,0 +1,20 @@
+[Unit]
+Description=wxclaw — Shared WeChat ClawBot (iLink 3.0) Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/dev/projects/wxclaw
+Environment=WXCLAW_STATE_DIR=/root/.local/state/wxclaw
+Environment=PATH=/root/.bun/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/root/.bun/bin/bun run /root/dev/projects/wxclaw/src/cli/index.ts daemon
+Restart=on-failure
+RestartSec=5
+UMask=0077
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target
