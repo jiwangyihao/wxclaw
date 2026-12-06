@@ -7,7 +7,7 @@
 [![Runtime: Bun](https://img.shields.io/badge/runtime-Bun%20%3E%3D1.1-f9f1e1?logo=bun&logoColor=000)](https://bun.sh)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178c6?logo=typescript&logoColor=fff)](https://www.typescriptlang.org)
 [![Protocol: iLink 3.0](https://img.shields.io/badge/protocol-WeChat%20iLink%203.0-07c160?logo=wechat&logoColor=fff)](#工程保障--engineering-guarantees)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
+[![License: MPL-2.0](https://img.shields.io/badge/license-MPL--2.0-brightgreen.svg)](./LICENSE)
 
 ---
 
@@ -320,4 +320,4 @@ bun test
 
 - 本项目仅作为本地多 Agent 协作工具封装公开的微信 ClawBot（iLink 3.0）协议，与腾讯或微信官方无任何隶属关系。
 - 请合理控制发送频率，遵守微信平台服务条款与使用规范，勿用于群发骚扰或违规自动化行为。
-- 本项目基于 [MIT License](./LICENSE) 开源。
+- 本项目基于 [Mozilla Public License 2.0 (MPL-2.0)](./LICENSE) 开源。
