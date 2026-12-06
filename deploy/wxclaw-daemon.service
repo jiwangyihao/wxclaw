@@ -1,15 +1,26 @@
+# Systemd service template for wxclaw daemon
+#
+# System-wide install (replace YOUR_USER and /path/to/wxclaw):
+#   sudo cp deploy/wxclaw-daemon.service /etc/systemd/system/wxclaw-daemon.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now wxclaw-daemon.service
+#
+# User-level install (~/.config/systemd/user/wxclaw-daemon.service):
+#   Remove the User= line, change WantedBy=default.target, then run:
+#   systemctl --user daemon-reload && systemctl --user enable --now wxclaw-daemon.service
+
 [Unit]
-Description=wxclaw — Shared WeChat ClawBot (iLink 3.0) Daemon
+Description=wxclaw — Shared Multi-Account WeChat ClawBot (iLink 3.0) Daemon
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
-WorkingDirectory=/root/dev/projects/wxclaw
-Environment=WXCLAW_STATE_DIR=/root/.local/state/wxclaw
-Environment=PATH=/root/.bun/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/root/.bun/bin/bun run /root/dev/projects/wxclaw/src/cli/index.ts daemon
+User=YOUR_USER
+WorkingDirectory=/path/to/wxclaw
+Environment=WXCLAW_STATE_DIR=%h/.local/state/wxclaw
+Environment=PATH=%h/.bun/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=%h/.bun/bin/bun run /path/to/wxclaw/src/cli/index.ts daemon
 Restart=on-failure
 RestartSec=5
 UMask=0077

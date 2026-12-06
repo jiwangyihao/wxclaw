@@ -1,3 +1,4 @@
+import os from "node:os";
 import path from "node:path";
 
 export const WXCLAW_VERSION = "0.2.0";
@@ -10,7 +11,13 @@ export const BOT_AGENT = `wxclaw/${WXCLAW_VERSION}`;
 
 export const DEFAULT_API_BASE_URL = "https://ilinkai.weixin.qq.com";
 export const DEFAULT_CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c";
-export const DEFAULT_STATE_DIR = "/root/.local/state/wxclaw";
+
+export function getDefaultStateDir(): string {
+  const xdgStateHome = process.env.XDG_STATE_HOME?.trim();
+  return path.join(xdgStateHome || path.join(os.homedir(), ".local", "state"), "wxclaw");
+}
+
+export const DEFAULT_STATE_DIR = getDefaultStateDir();
 
 export interface WxclawConfig {
   stateDir: string;
@@ -43,7 +50,8 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
 }
 
 export function loadConfig(overrides?: Partial<WxclawConfig>): WxclawConfig {
-  const stateDir = overrides?.stateDir ?? process.env.WXCLAW_STATE_DIR ?? DEFAULT_STATE_DIR;
+  const stateDir =
+    overrides?.stateDir ?? (process.env.WXCLAW_STATE_DIR?.trim() || getDefaultStateDir());
   return {
     stateDir,
     accountsPath: overrides?.accountsPath ?? path.join(stateDir, "accounts.json"),

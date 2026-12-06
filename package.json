@@ -1,9 +1,28 @@
 {
   "name": "wxclaw",
   "version": "0.2.0",
-  "description": "Shared WeChat ClawBot (iLink 3.0) daemon and unified multi-agent CLI",
+  "description": "Shared multi-account WeChat ClawBot (iLink 3.0) daemon and unified multi-agent CLI",
+  "license": "MIT",
   "type": "module",
-  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jiwangyihao/wxclaw.git"
+  },
+  "homepage": "https://github.com/jiwangyihao/wxclaw#readme",
+  "bugs": {
+    "url": "https://github.com/jiwangyihao/wxclaw/issues"
+  },
+  "keywords": [
+    "wechat",
+    "weixin",
+    "clawbot",
+    "ilink",
+    "cli",
+    "daemon",
+    "ai-agents",
+    "bun",
+    "typescript"
+  ],
   "bin": {
     "wxclaw": "./src/cli/index.ts"
   },

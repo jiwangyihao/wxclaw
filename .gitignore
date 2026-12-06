@@ -1,9 +1,10 @@
 node_modules/
-*.sqlite
-*.sqlite-wal
-*.sqlite-shm
-*.log
 dist/
-.DS_Store
+*.sqlite*
+*.sock
+*.png
+*.log
+accounts.json
 credentials.json
-login-qr.png
+.env*
+.DS_Store
