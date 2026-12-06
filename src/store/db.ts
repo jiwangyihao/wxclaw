@@ -3,6 +3,7 @@ import path from "node:path";
 import { ensureStateDirSync } from "./credentials.ts";
 
 export interface PeerRecord {
+  account_alias: string;
   peer_id: string;
   latest_context_token: string | null;
   last_inbound_at_ms: number | null;
@@ -11,6 +12,7 @@ export interface PeerRecord {
 }
 
 export interface PeerPublicStatus {
+  account: string;
   peer_id: string;
   is_owner: boolean;
   has_context_token: boolean;
@@ -35,6 +37,8 @@ export interface AttachmentRecord {
 
 export interface MessageRecord {
   seq: number;
+  account: string;
+  ilink_bot_id: string;
   server_msg_id: string | null;
   client_id: string | null;
   direction: "inbound" | "outbound";
@@ -48,6 +52,8 @@ export interface MessageRecord {
 }
 
 export interface FileEntry extends AttachmentRecord {
+  account: string;
+  ilink_bot_id: string;
   peer_id: string;
   server_msg_id: string | null;
   created_at_ms: number;
@@ -55,6 +61,8 @@ export interface FileEntry extends AttachmentRecord {
 }
 
 export interface DeliveryLogInput {
+  account_alias: string;
+  ilink_bot_id?: string;
   agent_name: string;
   peer_id: string;
   item_type: string;
@@ -74,6 +82,30 @@ export interface CircuitBreakerState {
   last_agent?: string;
   last_peer?: string;
 }
+
+export interface AccountStats {
+  messages_count: number;
+  inbound_count: number;
+  outbound_count: number;
+  attachments_count: number;
+}
+
+interface MessageRow {
+  seq: number;
+  account_alias: string;
+  ilink_bot_id: string;
+  server_msg_id: string | null;
+  client_id: string | null;
+  direction: "inbound" | "outbound";
+  peer_id: string;
+  msg_type: string;
+  text: string;
+  quote_msg_id: string | null;
+  quote_text: string | null;
+  created_at_ms: number;
+}
+
+const SCHEMA_VERSION = 2;
 
 export class WxclawStore {
   readonly db: Database;
@@ -95,19 +127,54 @@ export class WxclawStore {
     }
   }
 
+  private hasTable(name: string): boolean {
+    const row = this.db
+      .query<{ name: string }, [string]>("SELECT name FROM sqlite_master WHERE type='table' AND name=?")
+      .get(name);
+    return Boolean(row);
+  }
+
+  private hasColumn(table: string, col: string): boolean {
+    const rows = this.db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all();
+    return rows.some((r) => r.name === col);
+  }
+
   private migrate(): void {
+    const uv = this.db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? 0;
+
+    if (uv >= SCHEMA_VERSION && this.hasTable("messages") && this.hasColumn("messages", "account_alias")) {
+      return;
+    }
+
+    // Check if migrating from legacy v1 single-account schema
+    const isLegacyV1 = this.hasTable("messages") && !this.hasColumn("messages", "account_alias");
+
+    if (isLegacyV1) {
+      this.migrateFromV1();
+      return;
+    }
+
+    this.createV2Schema();
+    this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+  }
+
+  private createV2Schema(): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS peers (
-        peer_id TEXT PRIMARY KEY,
+        account_alias TEXT NOT NULL,
+        peer_id TEXT NOT NULL,
         latest_context_token TEXT,
         last_inbound_at_ms INTEGER,
         last_outbound_at_ms INTEGER,
-        is_owner INTEGER NOT NULL DEFAULT 0
+        is_owner INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (account_alias, peer_id)
       );
 
       CREATE TABLE IF NOT EXISTS messages (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        server_msg_id TEXT UNIQUE,
+        account_alias TEXT NOT NULL DEFAULT 'main',
+        ilink_bot_id TEXT NOT NULL DEFAULT '',
+        server_msg_id TEXT,
         client_id TEXT,
         direction TEXT NOT NULL,
         peer_id TEXT NOT NULL,
@@ -116,9 +183,11 @@ export class WxclawStore {
         quote_msg_id TEXT,
         quote_text TEXT,
         created_at_ms INTEGER NOT NULL,
-        raw_json TEXT
+        raw_json TEXT,
+        UNIQUE(account_alias, server_msg_id)
       );
 
+      CREATE INDEX IF NOT EXISTS idx_messages_account_seq ON messages(account_alias, seq);
       CREATE INDEX IF NOT EXISTS idx_messages_peer_seq ON messages(peer_id, seq);
       CREATE INDEX IF NOT EXISTS idx_messages_dir_seq ON messages(direction, seq);
       CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at_ms);
@@ -139,13 +208,17 @@ export class WxclawStore {
       CREATE INDEX IF NOT EXISTS idx_attachments_msg_seq ON attachments(msg_seq);
 
       CREATE TABLE IF NOT EXISTS agent_cursors (
-        agent_name TEXT PRIMARY KEY,
+        agent_name TEXT NOT NULL,
+        account_scope TEXT NOT NULL DEFAULT '',
         last_acked_seq INTEGER NOT NULL DEFAULT 0,
-        updated_at_ms INTEGER NOT NULL
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (agent_name, account_scope)
       );
 
       CREATE TABLE IF NOT EXISTS delivery_log (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_alias TEXT NOT NULL DEFAULT 'main',
+        ilink_bot_id TEXT NOT NULL DEFAULT '',
         agent_name TEXT NOT NULL,
         peer_id TEXT NOT NULL,
         item_type TEXT NOT NULL,
@@ -158,7 +231,7 @@ export class WxclawStore {
         created_at_ms INTEGER NOT NULL
       );
 
-      CREATE INDEX IF NOT EXISTS idx_delivery_log_created ON delivery_log(created_at_ms);
+      CREATE INDEX IF NOT EXISTS idx_delivery_log_acct_created ON delivery_log(account_alias, created_at_ms);
 
       CREATE TABLE IF NOT EXISTS kv_state (
         key TEXT PRIMARY KEY,
@@ -167,11 +240,65 @@ export class WxclawStore {
     `);
   }
 
+  private migrateFromV1(): void {
+    this.db.exec("PRAGMA foreign_keys = OFF;");
+    try {
+      this.db.exec("BEGIN TRANSACTION;");
+
+      this.db.exec(`
+        ALTER TABLE peers RENAME TO peers_v1;
+        ALTER TABLE messages RENAME TO messages_v1;
+        ALTER TABLE attachments RENAME TO attachments_v1;
+        ALTER TABLE agent_cursors RENAME TO agent_cursors_v1;
+        ALTER TABLE delivery_log RENAME TO delivery_log_v1;
+      `);
+
+      this.createV2Schema();
+
+      this.db.exec(`
+        INSERT INTO peers (account_alias, peer_id, latest_context_token, last_inbound_at_ms, last_outbound_at_ms, is_owner)
+        SELECT 'main', peer_id, latest_context_token, last_inbound_at_ms, last_outbound_at_ms, is_owner FROM peers_v1;
+
+        INSERT INTO messages (seq, account_alias, ilink_bot_id, server_msg_id, client_id, direction, peer_id, msg_type, text, quote_msg_id, quote_text, created_at_ms, raw_json)
+        SELECT seq, 'main', '', server_msg_id, client_id, direction, peer_id, msg_type, text, quote_msg_id, quote_text, created_at_ms, raw_json FROM messages_v1;
+
+        INSERT INTO attachments (id, msg_seq, kind, original_name, mime_type, size_bytes, local_path, sha256, status, error)
+        SELECT id, msg_seq, kind, original_name, mime_type, size_bytes, local_path, sha256, status, error FROM attachments_v1;
+
+        INSERT INTO agent_cursors (agent_name, account_scope, last_acked_seq, updated_at_ms)
+        SELECT agent_name, '', last_acked_seq, updated_at_ms FROM agent_cursors_v1;
+
+        INSERT INTO delivery_log (id, account_alias, ilink_bot_id, agent_name, peer_id, item_type, client_id, server_msg_id, file_path, ret, errmsg, delivery_status, created_at_ms)
+        SELECT id, 'main', '', agent_name, peer_id, item_type, client_id, server_msg_id, file_path, ret, errmsg, delivery_status, created_at_ms FROM delivery_log_v1;
+
+        INSERT OR IGNORE INTO kv_state (key, value)
+        SELECT 'get_updates_buf:main', value FROM kv_state WHERE key = 'get_updates_buf';
+
+        INSERT OR IGNORE INTO kv_state (key, value)
+        SELECT 'circuit_breaker:main', value FROM kv_state WHERE key = 'circuit_breaker';
+
+        DROP TABLE peers_v1;
+        DROP TABLE attachments_v1;
+        DROP TABLE messages_v1;
+        DROP TABLE agent_cursors_v1;
+        DROP TABLE delivery_log_v1;
+      `);
+
+      this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      this.db.exec("ROLLBACK;");
+      throw err;
+    } finally {
+      this.db.exec("PRAGMA foreign_keys = ON;");
+    }
+  }
+
   close(): void {
     this.db.close();
   }
 
-  // ---- KV State ----
+  // ---- KV State (per-account namespaced) ----
 
   getKv(key: string): string | null {
     const row = this.db.query<{ value: string }, [string]>("SELECT value FROM kv_state WHERE key = ?").get(key);
@@ -188,18 +315,18 @@ export class WxclawStore {
     this.db.query("DELETE FROM kv_state WHERE key = ?").run(key);
   }
 
-  getUpdatesBuf(): string {
-    return this.getKv("get_updates_buf") ?? "";
+  getUpdatesBuf(accountAlias: string): string {
+    return this.getKv(`get_updates_buf:${accountAlias}`) ?? "";
   }
 
-  setUpdatesBuf(buf: string): void {
+  setUpdatesBuf(accountAlias: string, buf: string): void {
     if (buf) {
-      this.setKv("get_updates_buf", buf);
+      this.setKv(`get_updates_buf:${accountAlias}`, buf);
     }
   }
 
-  getCircuitBreaker(): CircuitBreakerState {
-    const raw = this.getKv("circuit_breaker");
+  getCircuitBreaker(accountAlias: string): CircuitBreakerState {
+    const raw = this.getKv(`circuit_breaker:${accountAlias}`);
     if (!raw) return { tripped: false };
     try {
       const parsed = JSON.parse(raw) as CircuitBreakerState;
@@ -215,34 +342,39 @@ export class WxclawStore {
     }
   }
 
-  setCircuitBreaker(state: CircuitBreakerState): void {
-    this.setKv("circuit_breaker", JSON.stringify(state));
+  setCircuitBreaker(accountAlias: string, state: CircuitBreakerState): void {
+    this.setKv(`circuit_breaker:${accountAlias}`, JSON.stringify(state));
   }
 
-  resetCircuitBreaker(): void {
-    this.setCircuitBreaker({ tripped: false });
+  resetCircuitBreaker(accountAlias: string): void {
+    this.setCircuitBreaker(accountAlias, { tripped: false });
   }
 
-  // ---- Peers ----
+  // ---- Peers (keyed by account_alias + peer_id) ----
 
-  upsertOwnerPeer(peerId: string): void {
-    if (!peerId) return;
+  upsertOwnerPeer(accountAlias: string, peerId: string): void {
+    if (!accountAlias || !peerId) return;
     this.db
       .query(
-        `INSERT INTO peers (peer_id, is_owner) VALUES (?, 1)
-         ON CONFLICT(peer_id) DO UPDATE SET is_owner = 1`,
+        `INSERT INTO peers (account_alias, peer_id, is_owner) VALUES (?, ?, 1)
+         ON CONFLICT(account_alias, peer_id) DO UPDATE SET is_owner = 1`,
       )
-      .run(peerId);
+      .run(accountAlias, peerId);
   }
 
-  upsertPeerInbound(peerId: string, contextToken: string | undefined, timestampMs: number): void {
-    if (!peerId) return;
+  upsertPeerInbound(
+    accountAlias: string,
+    peerId: string,
+    contextToken: string | undefined,
+    timestampMs: number,
+  ): void {
+    if (!accountAlias || !peerId) return;
     const token = contextToken?.trim() || null;
     this.db
       .query(
-        `INSERT INTO peers (peer_id, latest_context_token, last_inbound_at_ms, is_owner)
-         VALUES (?, ?, ?, 0)
-         ON CONFLICT(peer_id) DO UPDATE SET
+        `INSERT INTO peers (account_alias, peer_id, latest_context_token, last_inbound_at_ms, is_owner)
+         VALUES (?, ?, ?, ?, 0)
+         ON CONFLICT(account_alias, peer_id) DO UPDATE SET
            latest_context_token = COALESCE(excluded.latest_context_token, peers.latest_context_token),
            last_inbound_at_ms = CASE
              WHEN peers.last_inbound_at_ms IS NULL OR excluded.last_inbound_at_ms >= peers.last_inbound_at_ms
@@ -250,44 +382,57 @@ export class WxclawStore {
              ELSE peers.last_inbound_at_ms
            END`,
       )
-      .run(peerId, token, timestampMs);
+      .run(accountAlias, peerId, token, timestampMs);
   }
 
-  markPeerOutbound(peerId: string, timestampMs: number): void {
-    if (!peerId) return;
+  markPeerOutbound(accountAlias: string, peerId: string, timestampMs: number): void {
+    if (!accountAlias || !peerId) return;
     this.db
       .query(
-        `INSERT INTO peers (peer_id, last_outbound_at_ms, is_owner)
-         VALUES (?, ?, 0)
-         ON CONFLICT(peer_id) DO UPDATE SET last_outbound_at_ms = excluded.last_outbound_at_ms`,
+        `INSERT INTO peers (account_alias, peer_id, last_outbound_at_ms, is_owner)
+         VALUES (?, ?, ?, 0)
+         ON CONFLICT(account_alias, peer_id) DO UPDATE SET last_outbound_at_ms = excluded.last_outbound_at_ms`,
       )
-      .run(peerId, timestampMs);
+      .run(accountAlias, peerId, timestampMs);
   }
 
-  getPeer(peerId: string): PeerRecord | null {
+  getPeer(accountAlias: string, peerId: string): PeerRecord | null {
     return (
       this.db
-        .query<PeerRecord, [string]>(
-          "SELECT peer_id, latest_context_token, last_inbound_at_ms, last_outbound_at_ms, is_owner FROM peers WHERE peer_id = ?",
+        .query<PeerRecord, [string, string]>(
+          `SELECT account_alias, peer_id, latest_context_token, last_inbound_at_ms, last_outbound_at_ms, is_owner
+           FROM peers WHERE account_alias = ? AND peer_id = ?`,
         )
-        .get(peerId) ?? null
+        .get(accountAlias, peerId) ?? null
     );
   }
 
-  listRawPeers(): PeerRecord[] {
+  listRawPeers(accountAlias?: string): PeerRecord[] {
+    if (accountAlias) {
+      return this.db
+        .query<PeerRecord, [string]>(
+          `SELECT account_alias, peer_id, latest_context_token, last_inbound_at_ms, last_outbound_at_ms, is_owner
+           FROM peers WHERE account_alias = ?
+           ORDER BY COALESCE(last_inbound_at_ms, 0) DESC, is_owner DESC`,
+        )
+        .all(accountAlias);
+    }
     return this.db
       .query<PeerRecord, []>(
-        "SELECT peer_id, latest_context_token, last_inbound_at_ms, last_outbound_at_ms, is_owner FROM peers ORDER BY COALESCE(last_inbound_at_ms, 0) DESC, is_owner DESC",
+        `SELECT account_alias, peer_id, latest_context_token, last_inbound_at_ms, last_outbound_at_ms, is_owner
+         FROM peers ORDER BY COALESCE(last_inbound_at_ms, 0) DESC, is_owner DESC`,
       )
       .all();
   }
 
-  listPublicPeers(activeWindowMs: number, nowMs = Date.now()): PeerPublicStatus[] {
-    return this.listRawPeers().map((p) => {
+  listPublicPeers(activeWindowMs: number, opts?: { account?: string; nowMs?: number }): PeerPublicStatus[] {
+    const nowMs = opts?.nowMs ?? Date.now();
+    return this.listRawPeers(opts?.account).map((p) => {
       const hasToken = Boolean(p.latest_context_token);
       const elapsed = p.last_inbound_at_ms != null ? Math.max(0, nowMs - p.last_inbound_at_ms) : Infinity;
       const remainingMs = hasToken && Number.isFinite(elapsed) ? Math.max(0, activeWindowMs - elapsed) : 0;
       return {
+        account: p.account_alias,
         peer_id: p.peer_id,
         is_owner: p.is_owner === 1,
         has_context_token: hasToken,
@@ -302,6 +447,8 @@ export class WxclawStore {
   // ---- Messages & Attachments ----
 
   insertMessage(input: {
+    account_alias: string;
+    ilink_bot_id?: string;
     server_msg_id?: string | null;
     client_id?: string | null;
     direction: "inbound" | "outbound";
@@ -315,8 +462,10 @@ export class WxclawStore {
   }): { seq: number; inserted: boolean } {
     if (input.server_msg_id) {
       const existing = this.db
-        .query<{ seq: number }, [string]>("SELECT seq FROM messages WHERE server_msg_id = ?")
-        .get(input.server_msg_id);
+        .query<{ seq: number }, [string, string]>(
+          "SELECT seq FROM messages WHERE account_alias = ? AND server_msg_id = ?",
+        )
+        .get(input.account_alias, input.server_msg_id);
       if (existing) {
         return { seq: existing.seq, inserted: false };
       }
@@ -324,10 +473,12 @@ export class WxclawStore {
 
     const res = this.db
       .query(
-        `INSERT INTO messages (server_msg_id, client_id, direction, peer_id, msg_type, text, quote_msg_id, quote_text, created_at_ms, raw_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO messages (account_alias, ilink_bot_id, server_msg_id, client_id, direction, peer_id, msg_type, text, quote_msg_id, quote_text, created_at_ms, raw_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
+        input.account_alias,
+        input.ilink_bot_id ?? "",
         input.server_msg_id ?? null,
         input.client_id ?? null,
         input.direction,
@@ -380,37 +531,58 @@ export class WxclawStore {
     return map;
   }
 
-  private hydrateMessages(
-    rows: Array<Omit<MessageRecord, "attachments">>,
-  ): MessageRecord[] {
+  private hydrateMessages(rows: MessageRow[]): MessageRecord[] {
     const attMap = this.getAttachmentsForSeqs(rows.map((r) => r.seq));
     return rows.map((r) => ({
-      ...r,
+      seq: r.seq,
+      account: r.account_alias,
+      ilink_bot_id: r.ilink_bot_id,
+      server_msg_id: r.server_msg_id,
+      client_id: r.client_id,
+      direction: r.direction,
+      peer_id: r.peer_id,
+      msg_type: r.msg_type,
+      text: r.text,
+      quote_msg_id: r.quote_msg_id,
+      quote_text: r.quote_text,
+      created_at_ms: r.created_at_ms,
       attachments: attMap.get(r.seq) ?? [],
     }));
   }
 
-  getMessageByIdOrSeq(idOrSeq: string): MessageRecord | null {
+  getMessageByIdOrSeq(idOrSeq: string, accountAlias?: string): MessageRecord | null {
     const trimmed = idOrSeq.trim();
     if (!trimmed) return null;
 
-    // Try exact server_msg_id match first (handles uint64 strings safely)
-    let row = this.db
-      .query<Omit<MessageRecord, "attachments">, [string]>(
-        `SELECT seq, server_msg_id, client_id, direction, peer_id, msg_type, text, quote_msg_id, quote_text, created_at_ms
-         FROM messages WHERE server_msg_id = ?`,
-      )
-      .get(trimmed);
+    let row: MessageRow | null = null;
+    if (accountAlias) {
+      row =
+        this.db
+          .query<MessageRow, [string, string]>(
+            `SELECT seq, account_alias, ilink_bot_id, server_msg_id, client_id, direction, peer_id, msg_type, text, quote_msg_id, quote_text, created_at_ms
+             FROM messages WHERE account_alias = ? AND server_msg_id = ?`,
+          )
+          .get(accountAlias, trimmed) ?? null;
+    } else {
+      row =
+        this.db
+          .query<MessageRow, [string]>(
+            `SELECT seq, account_alias, ilink_bot_id, server_msg_id, client_id, direction, peer_id, msg_type, text, quote_msg_id, quote_text, created_at_ms
+             FROM messages WHERE server_msg_id = ? ORDER BY seq DESC LIMIT 1`,
+          )
+          .get(trimmed) ?? null;
+    }
 
     if (!row && /^\d+$/.test(trimmed)) {
       const seqNum = Number.parseInt(trimmed, 10);
       if (Number.isSafeInteger(seqNum)) {
-        row = this.db
-          .query<Omit<MessageRecord, "attachments">, [number]>(
-            `SELECT seq, server_msg_id, client_id, direction, peer_id, msg_type, text, quote_msg_id, quote_text, created_at_ms
-             FROM messages WHERE seq = ?`,
-          )
-          .get(seqNum);
+        row =
+          this.db
+            .query<MessageRow, [number]>(
+              `SELECT seq, account_alias, ilink_bot_id, server_msg_id, client_id, direction, peer_id, msg_type, text, quote_msg_id, quote_text, created_at_ms
+               FROM messages WHERE seq = ?`,
+            )
+            .get(seqNum) ?? null;
       }
     }
 
@@ -418,29 +590,34 @@ export class WxclawStore {
     return this.hydrateMessages([row])[0] ?? null;
   }
 
-  getMessageTextByServerId(serverMsgId: string): string | null {
+  getMessageTextByServerId(accountAlias: string, serverMsgId: string): string | null {
     const row = this.db
-      .query<{ text: string; msg_type: string }, [string]>(
-        "SELECT text, msg_type FROM messages WHERE server_msg_id = ?",
+      .query<{ text: string; msg_type: string }, [string, string]>(
+        "SELECT text, msg_type FROM messages WHERE account_alias = ? AND server_msg_id = ?",
       )
-      .get(serverMsgId);
+      .get(accountAlias, serverMsgId);
     if (!row) return null;
     return row.text || `[${row.msg_type}]`;
   }
 
   // ---- Agent Cursors & Inbox ----
 
-  getAgentCursor(agentName: string): number {
+  getAgentCursor(agentName: string, accountScope = ""): number {
     const row = this.db
-      .query<{ last_acked_seq: number }, [string]>(
-        "SELECT last_acked_seq FROM agent_cursors WHERE agent_name = ?",
+      .query<{ last_acked_seq: number }, [string, string]>(
+        "SELECT last_acked_seq FROM agent_cursors WHERE agent_name = ? AND account_scope = ?",
       )
-      .get(agentName);
+      .get(agentName, accountScope);
     return row?.last_acked_seq ?? 0;
   }
 
-  ackCursor(agentName: string, upToIdOrSeq: string): { agent_name: string; last_acked_seq: number } {
-    const msg = this.getMessageByIdOrSeq(upToIdOrSeq);
+  ackCursor(
+    agentName: string,
+    upToIdOrSeq: string,
+    accountAlias?: string,
+  ): { agent_name: string; account: string | null; last_acked_seq: number } {
+    const scope = accountAlias?.trim() ?? "";
+    const msg = this.getMessageByIdOrSeq(upToIdOrSeq, scope || undefined);
     let targetSeq: number;
     if (msg) {
       targetSeq = msg.seq;
@@ -453,38 +630,46 @@ export class WxclawStore {
     const now = Date.now();
     this.db
       .query(
-        `INSERT INTO agent_cursors (agent_name, last_acked_seq, updated_at_ms)
-         VALUES (?, ?, ?)
-         ON CONFLICT(agent_name) DO UPDATE SET
+        `INSERT INTO agent_cursors (agent_name, account_scope, last_acked_seq, updated_at_ms)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(agent_name, account_scope) DO UPDATE SET
            last_acked_seq = MAX(agent_cursors.last_acked_seq, excluded.last_acked_seq),
            updated_at_ms = excluded.updated_at_ms`,
       )
-      .run(agentName, targetSeq, now);
+      .run(agentName, scope, targetSeq, now);
 
     return {
       agent_name: agentName,
-      last_acked_seq: this.getAgentCursor(agentName),
+      account: scope || null,
+      last_acked_seq: this.getAgentCursor(agentName, scope),
     };
   }
 
   queryInbox(params: {
+    account?: string;
     cursor?: string;
     unread?: boolean;
     limit?: number;
     peer?: string;
     sinceMs?: number;
     includeOutbound?: boolean;
-  }): { messages: MessageRecord[]; cursor_seq: number | null; latest_seq: number } {
+  }): { messages: MessageRecord[]; account: string | null; cursor_seq: number | null; latest_seq: number } {
     const conditions: string[] = [];
     const args: Array<string | number> = [];
+    const scope = params.account?.trim() || "";
 
     if (!params.includeOutbound) {
       conditions.push("direction = 'inbound'");
     }
 
+    if (scope) {
+      conditions.push("account_alias = ?");
+      args.push(scope);
+    }
+
     let cursorSeq: number | null = null;
     if (params.cursor) {
-      cursorSeq = this.getAgentCursor(params.cursor);
+      cursorSeq = this.getAgentCursor(params.cursor, scope);
       if (params.unread) {
         conditions.push("seq > ?");
         args.push(cursorSeq);
@@ -504,38 +689,48 @@ export class WxclawStore {
     const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     const limit = Math.max(1, Math.min(params.limit ?? 50, 500));
 
-    // When reading unread with a cursor, return oldest-first so agents process in order;
-    // otherwise return newest N messages ordered chronologically (ascending seq).
-    let rows: Array<Omit<MessageRecord, "attachments">>;
+    let rows: MessageRow[];
     if (params.cursor && params.unread) {
       rows = this.db
-        .query<Omit<MessageRecord, "attachments">, Array<string | number>>(
-          `SELECT seq, server_msg_id, client_id, direction, peer_id, msg_type, text, quote_msg_id, quote_text, created_at_ms
+        .query<MessageRow, Array<string | number>>(
+          `SELECT seq, account_alias, ilink_bot_id, server_msg_id, client_id, direction, peer_id, msg_type, text, quote_msg_id, quote_text, created_at_ms
            FROM messages ${where} ORDER BY seq ASC LIMIT ?`,
         )
         .all(...args, limit);
     } else {
       rows = this.db
-        .query<Omit<MessageRecord, "attachments">, Array<string | number>>(
-          `SELECT seq, server_msg_id, client_id, direction, peer_id, msg_type, text, quote_msg_id, quote_text, created_at_ms
+        .query<MessageRow, Array<string | number>>(
+          `SELECT seq, account_alias, ilink_bot_id, server_msg_id, client_id, direction, peer_id, msg_type, text, quote_msg_id, quote_text, created_at_ms
            FROM messages ${where} ORDER BY seq DESC LIMIT ?`,
         )
         .all(...args, limit)
         .reverse();
     }
 
-    const maxRow = this.db.query<{ max_seq: number | null }, []>("SELECT MAX(seq) AS max_seq FROM messages").get();
+    const maxRow = scope
+      ? this.db
+          .query<{ max_seq: number | null }, [string]>(
+            "SELECT MAX(seq) AS max_seq FROM messages WHERE account_alias = ?",
+          )
+          .get(scope)
+      : this.db.query<{ max_seq: number | null }, []>("SELECT MAX(seq) AS max_seq FROM messages").get();
+
     return {
       messages: this.hydrateMessages(rows),
+      account: scope || null,
       cursor_seq: cursorSeq,
       latest_seq: maxRow?.max_seq ?? 0,
     };
   }
 
-  listFiles(params: { limit?: number; peer?: string; sinceMs?: number }): FileEntry[] {
+  listFiles(params: { account?: string; limit?: number; peer?: string; sinceMs?: number }): FileEntry[] {
     const conditions: string[] = [];
     const args: Array<string | number> = [];
 
+    if (params.account?.trim()) {
+      conditions.push("m.account_alias = ?");
+      args.push(params.account.trim());
+    }
     if (params.peer) {
       conditions.push("m.peer_id = ?");
       args.push(params.peer);
@@ -548,11 +743,20 @@ export class WxclawStore {
     const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     const limit = Math.max(1, Math.min(params.limit ?? 50, 500));
 
-    return this.db
-      .query<FileEntry, Array<string | number>>(
+    interface FileRow extends AttachmentRecord {
+      account_alias: string;
+      ilink_bot_id: string;
+      peer_id: string;
+      server_msg_id: string | null;
+      created_at_ms: number;
+      direction: string;
+    }
+
+    const rows = this.db
+      .query<FileRow, Array<string | number>>(
         `SELECT a.id, a.msg_seq, a.kind, a.original_name, a.mime_type, a.size_bytes,
                 a.local_path, a.sha256, a.status, a.error,
-                m.peer_id, m.server_msg_id, m.created_at_ms, m.direction
+                m.account_alias, m.ilink_bot_id, m.peer_id, m.server_msg_id, m.created_at_ms, m.direction
          FROM attachments a
          JOIN messages m ON m.seq = a.msg_seq
          ${where}
@@ -560,6 +764,25 @@ export class WxclawStore {
          LIMIT ?`,
       )
       .all(...args, limit);
+
+    return rows.map((r) => ({
+      id: r.id,
+      msg_seq: r.msg_seq,
+      kind: r.kind,
+      original_name: r.original_name,
+      mime_type: r.mime_type,
+      size_bytes: r.size_bytes,
+      local_path: r.local_path,
+      sha256: r.sha256,
+      status: r.status,
+      error: r.error,
+      account: r.account_alias,
+      ilink_bot_id: r.ilink_bot_id,
+      peer_id: r.peer_id,
+      server_msg_id: r.server_msg_id,
+      created_at_ms: r.created_at_ms,
+      direction: r.direction,
+    }));
   }
 
   // ---- Delivery Log & Stats ----
@@ -567,10 +790,12 @@ export class WxclawStore {
   insertDeliveryLog(entry: DeliveryLogInput): void {
     this.db
       .query(
-        `INSERT INTO delivery_log (agent_name, peer_id, item_type, client_id, server_msg_id, file_path, ret, errmsg, delivery_status, created_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO delivery_log (account_alias, ilink_bot_id, agent_name, peer_id, item_type, client_id, server_msg_id, file_path, ret, errmsg, delivery_status, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
+        entry.account_alias,
+        entry.ilink_bot_id ?? "",
         entry.agent_name,
         entry.peer_id,
         entry.item_type,
@@ -584,19 +809,52 @@ export class WxclawStore {
       );
   }
 
-  getRecentDeliveryTimestamps(windowMs: number, nowMs = Date.now()): number[] {
+  getRecentDeliveryTimestamps(accountAlias: string, windowMs: number, nowMs = Date.now()): number[] {
     const cutoff = nowMs - windowMs;
     const rows = this.db
-      .query<{ created_at_ms: number }, [number]>(
+      .query<{ created_at_ms: number }, [string, number]>(
         `SELECT created_at_ms FROM delivery_log
-         WHERE created_at_ms >= ? AND delivery_status IN ('delivered', 'silent_drop_suspected')
+         WHERE account_alias = ? AND created_at_ms >= ? AND delivery_status IN ('delivered', 'silent_drop_suspected')
          ORDER BY created_at_ms ASC`,
       )
-      .all(cutoff);
+      .all(accountAlias, cutoff);
     return rows.map((r) => r.created_at_ms);
   }
 
-  getStats(): { messages_count: number; inbound_count: number; outbound_count: number; attachments_count: number } {
+  getStats(accountAlias?: string): AccountStats {
+    if (accountAlias) {
+      const total =
+        this.db
+          .query<{ c: number }, [string]>("SELECT COUNT(*) AS c FROM messages WHERE account_alias = ?")
+          .get(accountAlias)?.c ?? 0;
+      const inbound =
+        this.db
+          .query<{ c: number }, [string]>(
+            "SELECT COUNT(*) AS c FROM messages WHERE account_alias = ? AND direction = 'inbound'",
+          )
+          .get(accountAlias)?.c ?? 0;
+      const outbound =
+        this.db
+          .query<{ c: number }, [string]>(
+            "SELECT COUNT(*) AS c FROM messages WHERE account_alias = ? AND direction = 'outbound'",
+          )
+          .get(accountAlias)?.c ?? 0;
+      const attachments =
+        this.db
+          .query<{ c: number }, [string]>(
+            `SELECT COUNT(*) AS c FROM attachments a
+             JOIN messages m ON m.seq = a.msg_seq
+             WHERE m.account_alias = ?`,
+          )
+          .get(accountAlias)?.c ?? 0;
+      return {
+        messages_count: total,
+        inbound_count: inbound,
+        outbound_count: outbound,
+        attachments_count: attachments,
+      };
+    }
+
     const total = this.db.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM messages").get()?.c ?? 0;
     const inbound =
       this.db.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM messages WHERE direction = 'inbound'").get()?.c ?? 0;

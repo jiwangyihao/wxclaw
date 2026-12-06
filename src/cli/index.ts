@@ -2,7 +2,16 @@
 import fs from "node:fs";
 import path from "node:path";
 import { loadConfig, WXCLAW_VERSION } from "../config.ts";
-import { WxclawDaemon, type DaemonStatusPayload, type SendResponsePayload } from "../daemon/daemon.ts";
+import {
+  WxclawDaemon,
+  type AccountStatusPayload,
+  type DaemonStatusPayload,
+  type SendResponsePayload,
+} from "../daemon/daemon.ts";
+import {
+  removeAccountAtomic,
+  setDefaultAccountAtomic,
+} from "../store/credentials.ts";
 import { WxclawStore, type FileEntry, type MessageRecord } from "../store/db.ts";
 import { DaemonUnavailableError, ipcRequest, ipcWatchStream } from "./ipc-client.ts";
 import { runQrLogin } from "./login.ts";
@@ -21,6 +30,8 @@ const BOOLEAN_FLAGS = new Set([
   "stdin",
   "wait",
   "no-wait",
+  "default",
+  "all",
   "help",
   "version",
 ]);
@@ -115,25 +126,30 @@ function printJson(data: unknown): void {
 }
 
 function printHelp(): void {
-  console.log(`wxclaw v${WXCLAW_VERSION} — Shared WeChat ClawBot (iLink 3.0) Daemon & Unified Multi-Agent CLI
+  console.log(`wxclaw v${WXCLAW_VERSION} — Shared Multi-Account WeChat ClawBot (iLink 3.0) Daemon & Unified CLI
 
 Usage:
-  wxclaw status [--json]
-  wxclaw login [--timeout 180] [--json]
-  wxclaw inbox [--cursor <agent>] [--unread] [--limit N] [--peer <id>] [--since 1h] [--json]
-  wxclaw read <id_or_seq> [--json]
-  wxclaw files [--limit N] [--peer <id>] [--since 24h] [--json]
-  wxclaw ack --cursor <agent> --up-to <id_or_seq> [--json]
-  wxclaw watch [--cursor <agent>] [--jsonl]
-  wxclaw send [--to <peer_id>] [--text "..."] [--stdin] [--file /abs/path]... [--agent <name>] [--wait|--no-wait] [--json]
-  wxclaw circuit-reset [--json]
+  wxclaw status [--account <alias>] [--json]
+  wxclaw accounts [--json]
+  wxclaw account default <alias> [--json]
+  wxclaw account remove <alias> [--json]
+  wxclaw login [--account <alias>] [--default] [--timeout 180] [--json]
+  wxclaw inbox [--account <alias>] [--cursor <agent>] [--unread] [--limit N] [--peer <id>] [--since 1h] [--json]
+  wxclaw read <id_or_seq> [--account <alias>] [--json]
+  wxclaw files [--account <alias>] [--limit N] [--peer <id>] [--since 24h] [--json]
+  wxclaw ack [--account <alias>] --cursor <agent> --up-to <id_or_seq> [--json]
+  wxclaw watch [--account <alias>] [--cursor <agent>] [--json|--jsonl]
+  wxclaw send [--account <alias>] [--to <peer_id>] [--text "..."] [--stdin] [--file /abs/path]... [--agent <name>] [--wait|--no-wait] [--json]
+  wxclaw circuit-reset [--account <alias>] [--all] [--json]
   wxclaw daemon
 `);
 }
 
 function formatMessageHuman(m: MessageRecord): string {
   const ts = new Date(m.created_at_ms).toISOString();
-  const lines = [`#${m.seq} [${ts}] (${m.direction}) peer=${m.peer_id} type=${m.msg_type}${m.server_msg_id ? ` id=${m.server_msg_id}` : ""}`];
+  const lines = [
+    `#${m.seq} [${ts}] [${m.account}] (${m.direction}) peer=${m.peer_id} type=${m.msg_type}${m.server_msg_id ? ` id=${m.server_msg_id}` : ""}`,
+  ];
   if (m.quote_text) {
     lines.push(`  > quote: ${m.quote_text}`);
   }
@@ -143,6 +159,21 @@ function formatMessageHuman(m: MessageRecord): string {
   for (const att of m.attachments) {
     lines.push(
       `  [attachment:${att.kind}] ${att.original_name} (${att.size_bytes}B, ${att.mime_type}, status=${att.status}) -> ${att.local_path || att.error || "(none)"}`,
+    );
+  }
+  return lines.join("\n");
+}
+
+function formatAccountHuman(a: AccountStatusPayload): string {
+  const defTag = a.is_default ? " [default]" : "";
+  const cb = a.circuit_breaker.tripped ? `TRIPPED (${a.circuit_breaker.reason})` : "closed";
+  const lines = [
+    `- ${a.alias}${defTag}: state=${a.state} bot=${a.ilink_bot_id} owner=${a.owner_user_id || "-"}`,
+    `    rate_limit=${a.rate_limit.used}/${a.rate_limit.limit} (${a.rate_limit.window_sec}s) circuit=${cb} msgs=${a.stats.messages_count} (in=${a.stats.inbound_count}, out=${a.stats.outbound_count}, files=${a.stats.attachments_count})`,
+  ];
+  for (const p of a.peers) {
+    lines.push(
+      `    peer ${p.peer_id}: window_active=${p.window_active} remaining=${p.window_remaining_sec}s has_context_token=${p.has_context_token}`,
     );
   }
   return lines.join("\n");
@@ -177,29 +208,34 @@ async function cmdDaemon(): Promise<void> {
 async function cmdStatus(flags: ParsedArgs["flags"]): Promise<void> {
   const config = loadConfig();
   const asJson = getBoolFlag(flags, "json");
+  const account = getStringFlag(flags, "account");
+  const qs = account ? `?account=${encodeURIComponent(account)}` : "";
+
   try {
-    const res = await ipcRequest<DaemonStatusPayload>({
+    const res = await ipcRequest<DaemonStatusPayload & { error?: string }>({
       socketPath: config.socketPath,
       method: "GET",
-      path: "/v1/status",
+      path: `/v1/status${qs}`,
       timeoutMs: 5_000,
     });
     if (asJson) {
       printJson(res.data);
+      if (res.status >= 400) process.exit(1);
       return;
     }
+    if (res.status >= 400) {
+      console.error(res.data.error ?? "Failed to fetch status");
+      process.exit(1);
+    }
     const s = res.data;
-    console.log(`wxclaw daemon: ${s.state} (pid=${s.pid}, uptime=${s.uptime_sec}s)`);
-    console.log(`bound: ${s.bound ? `yes (bot=${s.ilink_bot_id}, owner=${s.owner_user_id || "-"})` : "no (run 'wxclaw login')"}`);
-    console.log(`rate limit: ${s.rate_limit.used}/${s.rate_limit.limit} used in ${s.rate_limit.window_sec}s (remaining=${s.rate_limit.remaining})`);
-    console.log(`circuit breaker: ${s.circuit_breaker.tripped ? `TRIPPED (${s.circuit_breaker.reason})` : "closed"}`);
-    console.log(`messages: ${s.stats.messages_count} (in=${s.stats.inbound_count}, out=${s.stats.outbound_count}), attachments=${s.stats.attachments_count}`);
-    if (s.peers.length > 0) {
-      console.log("peers:");
-      for (const p of s.peers) {
-        console.log(
-          `  - ${p.peer_id}: window_active=${p.window_active} remaining=${p.window_remaining_sec}s has_context_token=${p.has_context_token}`,
-        );
+    console.log(`wxclaw daemon: ${s.state} (pid=${s.pid}, uptime=${s.uptime_sec}s, accounts=${s.accounts_count}, default=${s.default_account ?? "-"})`);
+    console.log(`total messages: ${s.stats.messages_count} (in=${s.stats.inbound_count}, out=${s.stats.outbound_count}), attachments=${s.stats.attachments_count}`);
+    if (s.accounts.length === 0) {
+      console.log("bound accounts: none (run 'wxclaw login --account main')");
+    } else {
+      console.log("accounts:");
+      for (const a of s.accounts) {
+        console.log(formatAccountHuman(a));
       }
     }
   } catch (err) {
@@ -218,18 +254,139 @@ async function cmdStatus(flags: ParsedArgs["flags"]): Promise<void> {
   }
 }
 
+async function cmdAccounts(flags: ParsedArgs["flags"]): Promise<void> {
+  const config = loadConfig();
+  const asJson = getBoolFlag(flags, "json");
+  const res = await ipcRequest<{ ok: boolean; default_account: string | null; accounts: AccountStatusPayload[] }>({
+    socketPath: config.socketPath,
+    method: "GET",
+    path: "/v1/accounts",
+    timeoutMs: 5_000,
+  });
+
+  if (asJson) {
+    printJson(res.data);
+    return;
+  }
+  if (res.data.accounts.length === 0) {
+    console.log("(no bound accounts — run 'wxclaw login --account main')");
+    return;
+  }
+  for (const a of res.data.accounts) {
+    console.log(formatAccountHuman(a));
+  }
+}
+
+async function cmdAccountManage(positionals: string[], flags: ParsedArgs["flags"]): Promise<void> {
+  const sub = positionals[0];
+  const alias = positionals[1];
+  const asJson = getBoolFlag(flags, "json");
+  const config = loadConfig();
+
+  if (sub === "default") {
+    if (!alias) throw new Error("Usage: wxclaw account default <alias> [--json]");
+    let data: unknown;
+    let status = 200;
+    try {
+      const res = await ipcRequest({
+        socketPath: config.socketPath,
+        method: "POST",
+        path: "/v1/accounts/default",
+        body: { alias },
+        timeoutMs: 5_000,
+      });
+      status = res.status;
+      data = res.data;
+    } catch (err) {
+      if (err instanceof DaemonUnavailableError) {
+        const updated = await setDefaultAccountAtomic({
+          accountsPath: config.accountsPath,
+          legacyCredentialsPath: config.credentialsPath,
+          alias,
+        });
+        data = { ok: true, default_account: updated.find((a) => a.is_default)?.alias ?? null };
+      } else {
+        throw err;
+      }
+    }
+
+    if (asJson) {
+      printJson(data);
+    } else if (status < 400) {
+      console.log(`Default account set to '${alias}'.`);
+    } else {
+      console.error((data as { error?: string })?.error ?? "Failed to set default account");
+    }
+    if (status >= 400) process.exit(1);
+    return;
+  }
+
+  if (sub === "remove" || sub === "rm" || sub === "delete") {
+    if (!alias) throw new Error("Usage: wxclaw account remove <alias> [--json]");
+    let data: unknown;
+    let status = 200;
+    try {
+      const res = await ipcRequest({
+        socketPath: config.socketPath,
+        method: "POST",
+        path: "/v1/accounts/remove",
+        body: { alias },
+        timeoutMs: 10_000,
+      });
+      status = res.status;
+      data = res.data;
+    } catch (err) {
+      if (err instanceof DaemonUnavailableError) {
+        const res = await removeAccountAtomic({
+          accountsPath: config.accountsPath,
+          legacyCredentialsPath: config.credentialsPath,
+          alias,
+        });
+        data = {
+          ok: true,
+          removed: res.removed.alias,
+          default_account: res.remaining.find((a) => a.is_default)?.alias ?? null,
+        };
+      } else {
+        throw err;
+      }
+    }
+
+    if (asJson) {
+      printJson(data);
+    } else if (status < 400) {
+      console.log(`Account '${alias}' removed (poller stopped; historical messages preserved in SQLite).`);
+    } else {
+      console.error((data as { error?: string })?.error ?? "Failed to remove account");
+    }
+    if (status >= 400) process.exit(1);
+    return;
+  }
+
+  throw new Error("Usage: wxclaw account <default|remove> <alias> [--json]");
+}
+
 async function cmdLogin(flags: ParsedArgs["flags"]): Promise<void> {
   const config = loadConfig();
   const asJson = getBoolFlag(flags, "json");
+  const account = getStringFlag(flags, "account");
+  const setDefault = getBoolFlag(flags, "default");
   const timeoutRaw = getStringFlag(flags, "timeout");
   const timeoutSec = timeoutRaw ? Number.parseInt(timeoutRaw, 10) : 180;
 
-  const result = await runQrLogin({ config, timeoutSec, json: asJson });
+  const result = await runQrLogin({
+    config,
+    account,
+    setDefault,
+    timeoutSec,
+    json: asJson,
+  });
+
   if (asJson) {
     printJson(result);
   } else if (result.ok) {
     console.log(
-      `Login succeeded (${result.status})! bot=${result.ilink_bot_id ?? "-"} user=${result.ilink_user_id ?? "-"} daemon_reloaded=${result.daemon_reloaded}`,
+      `Login succeeded (${result.status})! account=${result.account ?? "-"}${result.is_default ? " [default]" : ""} bot=${result.ilink_bot_id ?? "-"} user=${result.ilink_user_id ?? "-"} daemon_reloaded=${result.daemon_reloaded}`,
     );
   } else {
     console.error(`Login failed (${result.status}): ${result.error ?? "unknown error"}`);
@@ -240,6 +397,7 @@ async function cmdLogin(flags: ParsedArgs["flags"]): Promise<void> {
 async function cmdInbox(flags: ParsedArgs["flags"]): Promise<void> {
   const config = loadConfig();
   const asJson = getBoolFlag(flags, "json");
+  const account = getStringFlag(flags, "account");
   const cursor = getStringFlag(flags, "cursor");
   const unread = getBoolFlag(flags, "unread");
   const limitRaw = getStringFlag(flags, "limit");
@@ -247,9 +405,16 @@ async function cmdInbox(flags: ParsedArgs["flags"]): Promise<void> {
   const peer = getStringFlag(flags, "peer");
   const sinceMs = parseDurationToSinceMs(getStringFlag(flags, "since"));
 
-  let data: { ok: boolean; messages: MessageRecord[]; cursor_seq: number | null; latest_seq: number };
+  let data: {
+    ok: boolean;
+    account: string | null;
+    messages: MessageRecord[];
+    cursor_seq: number | null;
+    latest_seq: number;
+  };
   try {
     const qs = new URLSearchParams();
+    if (account) qs.set("account", account);
     if (cursor) qs.set("cursor", cursor);
     if (unread) qs.set("unread", "1");
     qs.set("limit", String(limit));
@@ -266,7 +431,7 @@ async function cmdInbox(flags: ParsedArgs["flags"]): Promise<void> {
     if (err instanceof DaemonUnavailableError && fs.existsSync(config.dbPath)) {
       const store = new WxclawStore(config.dbPath, { readonly: true });
       try {
-        data = { ok: true, ...store.queryInbox({ cursor, unread, limit, peer, sinceMs }) };
+        data = { ok: true, ...store.queryInbox({ account, cursor, unread, limit, peer, sinceMs }) };
       } finally {
         store.close();
       }
@@ -290,9 +455,11 @@ async function cmdInbox(flags: ParsedArgs["flags"]): Promise<void> {
 
 async function cmdRead(positionals: string[], flags: ParsedArgs["flags"]): Promise<void> {
   const id = positionals[0];
-  if (!id) throw new Error("Usage: wxclaw read <id_or_seq> [--json]");
+  if (!id) throw new Error("Usage: wxclaw read <id_or_seq> [--account <alias>] [--json]");
   const config = loadConfig();
   const asJson = getBoolFlag(flags, "json");
+  const account = getStringFlag(flags, "account");
+  const qs = account ? `?account=${encodeURIComponent(account)}` : "";
 
   let result: { ok: boolean; message?: MessageRecord; error?: string };
   let status = 200;
@@ -300,7 +467,7 @@ async function cmdRead(positionals: string[], flags: ParsedArgs["flags"]): Promi
     const res = await ipcRequest<typeof result>({
       socketPath: config.socketPath,
       method: "GET",
-      path: `/v1/read/${encodeURIComponent(id)}`,
+      path: `/v1/read/${encodeURIComponent(id)}${qs}`,
       timeoutMs: 5_000,
     });
     status = res.status;
@@ -309,7 +476,7 @@ async function cmdRead(positionals: string[], flags: ParsedArgs["flags"]): Promi
     if (err instanceof DaemonUnavailableError && fs.existsSync(config.dbPath)) {
       const store = new WxclawStore(config.dbPath, { readonly: true });
       try {
-        const msg = store.getMessageByIdOrSeq(id);
+        const msg = store.getMessageByIdOrSeq(id, account);
         if (!msg) {
           status = 404;
           result = { ok: false, error: `Message not found: ${id}` };
@@ -337,14 +504,16 @@ async function cmdRead(positionals: string[], flags: ParsedArgs["flags"]): Promi
 async function cmdFiles(flags: ParsedArgs["flags"]): Promise<void> {
   const config = loadConfig();
   const asJson = getBoolFlag(flags, "json");
+  const account = getStringFlag(flags, "account");
   const limitRaw = getStringFlag(flags, "limit");
   const limit = limitRaw ? Number.parseInt(limitRaw, 10) : 50;
   const peer = getStringFlag(flags, "peer");
   const sinceMs = parseDurationToSinceMs(getStringFlag(flags, "since"));
 
-  let data: { ok: boolean; files: FileEntry[] };
+  let data: { ok: boolean; account?: string | null; files: FileEntry[] };
   try {
     const qs = new URLSearchParams({ limit: String(limit) });
+    if (account) qs.set("account", account);
     if (peer) qs.set("peer", peer);
     if (sinceMs != null) qs.set("since_ms", String(sinceMs));
     const res = await ipcRequest<typeof data>({
@@ -358,7 +527,7 @@ async function cmdFiles(flags: ParsedArgs["flags"]): Promise<void> {
     if (err instanceof DaemonUnavailableError && fs.existsSync(config.dbPath)) {
       const store = new WxclawStore(config.dbPath, { readonly: true });
       try {
-        data = { ok: true, files: store.listFiles({ limit, peer, sinceMs }) };
+        data = { ok: true, account: account ?? null, files: store.listFiles({ account, limit, peer, sinceMs }) };
       } finally {
         store.close();
       }
@@ -377,7 +546,7 @@ async function cmdFiles(flags: ParsedArgs["flags"]): Promise<void> {
   }
   for (const f of data.files) {
     console.log(
-      `#${f.msg_seq} [${f.kind}] ${f.original_name} (${f.size_bytes}B, ${f.mime_type}) -> ${f.local_path}`,
+      `#${f.msg_seq} [${f.account}] [${f.kind}] ${f.original_name} (${f.size_bytes}B, ${f.mime_type}) -> ${f.local_path}`,
     );
   }
 }
@@ -385,24 +554,32 @@ async function cmdFiles(flags: ParsedArgs["flags"]): Promise<void> {
 async function cmdAck(flags: ParsedArgs["flags"]): Promise<void> {
   const config = loadConfig();
   const asJson = getBoolFlag(flags, "json");
+  const account = getStringFlag(flags, "account");
   const cursor = getStringFlag(flags, "cursor");
   const upTo = getStringFlag(flags, "up-to");
   if (!cursor || !upTo) {
-    throw new Error("Usage: wxclaw ack --cursor <agent> --up-to <id_or_seq> [--json]");
+    throw new Error("Usage: wxclaw ack [--account <alias>] --cursor <agent> --up-to <id_or_seq> [--json]");
   }
 
-  const res = await ipcRequest<{ ok: boolean; agent_name?: string; last_acked_seq?: number; error?: string }>({
+  const res = await ipcRequest<{
+    ok: boolean;
+    agent_name?: string;
+    account?: string | null;
+    last_acked_seq?: number;
+    error?: string;
+  }>({
     socketPath: config.socketPath,
     method: "POST",
     path: "/v1/ack",
-    body: { cursor, up_to: upTo },
+    body: { ...(account ? { account } : {}), cursor, up_to: upTo },
     timeoutMs: 5_000,
   });
 
   if (asJson) {
     printJson(res.data);
   } else if (res.data.ok) {
-    console.log(`Cursor '${res.data.agent_name}' advanced to seq=${res.data.last_acked_seq}`);
+    const scopeNote = res.data.account ? ` (account=${res.data.account})` : " (all accounts)";
+    console.log(`Cursor '${res.data.agent_name}'${scopeNote} advanced to seq=${res.data.last_acked_seq}`);
   } else {
     console.error(res.data.error ?? "ack failed");
   }
@@ -411,6 +588,7 @@ async function cmdAck(flags: ParsedArgs["flags"]): Promise<void> {
 
 async function cmdWatch(flags: ParsedArgs["flags"]): Promise<void> {
   const config = loadConfig();
+  const account = getStringFlag(flags, "account");
   const cursor = getStringFlag(flags, "cursor");
   const jsonl = getBoolFlag(flags, "jsonl") || getBoolFlag(flags, "json");
   const ac = new AbortController();
@@ -420,6 +598,7 @@ async function cmdWatch(flags: ParsedArgs["flags"]): Promise<void> {
 
   await ipcWatchStream({
     socketPath: config.socketPath,
+    account,
     cursor,
     signal: ac.signal,
     onLine: (line) => {
@@ -440,6 +619,7 @@ async function cmdWatch(flags: ParsedArgs["flags"]): Promise<void> {
 async function cmdSend(flags: ParsedArgs["flags"]): Promise<void> {
   const config = loadConfig();
   const asJson = getBoolFlag(flags, "json");
+  const account = getStringFlag(flags, "account");
   const to = getStringFlag(flags, "to");
   let text = getStringFlag(flags, "text");
   if (getBoolFlag(flags, "stdin")) {
@@ -460,6 +640,7 @@ async function cmdSend(flags: ParsedArgs["flags"]): Promise<void> {
     method: "POST",
     path: "/v1/send",
     body: {
+      ...(account ? { account } : {}),
       ...(to ? { to } : {}),
       ...(text ? { text } : {}),
       ...(files.length > 0 ? { files } : {}),
@@ -474,7 +655,7 @@ async function cmdSend(flags: ParsedArgs["flags"]): Promise<void> {
     printJson(res.data);
   } else if (res.data.ok) {
     console.log(
-      `Sent ${res.data.items_sent?.length ?? 0} item(s) to ${res.data.peer_id} (last message_id=${res.data.server_message_id ?? "-"}, window_remaining=${res.data.window_remaining_sec ?? 0}s)`,
+      `Sent ${res.data.items_sent?.length ?? 0} item(s) via [${res.data.account ?? "-"}] to ${res.data.peer_id} (last message_id=${res.data.server_message_id ?? "-"}, window_remaining=${res.data.window_remaining_sec ?? 0}s)`,
     );
   } else {
     console.error(`Send failed [${res.data.error_code ?? "error"}]: ${res.data.error ?? "unknown error"}`);
@@ -486,16 +667,28 @@ async function cmdSend(flags: ParsedArgs["flags"]): Promise<void> {
 async function cmdCircuitReset(flags: ParsedArgs["flags"]): Promise<void> {
   const config = loadConfig();
   const asJson = getBoolFlag(flags, "json");
-  const res = await ipcRequest<{ ok: boolean; state?: string; error?: string }>({
+  const account = getStringFlag(flags, "account");
+  const all = getBoolFlag(flags, "all");
+
+  const res = await ipcRequest<{
+    ok: boolean;
+    account?: string;
+    reset_accounts?: string[];
+    state?: string;
+    error?: string;
+  }>({
     socketPath: config.socketPath,
     method: "POST",
     path: "/v1/circuit-reset",
+    body: { ...(account ? { account } : {}), ...(all ? { all: true } : {}) },
     timeoutMs: 5_000,
   });
+
   if (asJson) {
     printJson(res.data);
   } else if (res.data.ok) {
-    console.log(`Circuit breaker reset. Daemon state: ${res.data.state}`);
+    const targets = res.data.reset_accounts?.join(", ") || res.data.account || "-";
+    console.log(`Circuit breaker reset for [${targets}]. State: ${res.data.state}`);
   } else {
     console.error(res.data.error ?? "circuit-reset failed");
   }
@@ -519,6 +712,12 @@ async function main(): Promise<void> {
       break;
     case "status":
       await cmdStatus(parsed.flags);
+      break;
+    case "accounts":
+      await cmdAccounts(parsed.flags);
+      break;
+    case "account":
+      await cmdAccountManage(parsed.positionals, parsed.flags);
       break;
     case "login":
       await cmdLogin(parsed.flags);

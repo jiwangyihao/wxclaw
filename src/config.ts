@@ -1,6 +1,6 @@
 import path from "node:path";
 
-export const WXCLAW_VERSION = "0.1.0";
+export const WXCLAW_VERSION = "0.2.0";
 export const UPSTREAM_PROTOCOL_VERSION = "3.0.1";
 export const CHANNEL_VERSION = `${UPSTREAM_PROTOCOL_VERSION}/wxclaw-${WXCLAW_VERSION}`;
 export const ILINK_APP_ID = "bot";
@@ -14,6 +14,9 @@ export const DEFAULT_STATE_DIR = "/root/.local/state/wxclaw";
 
 export interface WxclawConfig {
   stateDir: string;
+  /** Primary multi-account credentials file (0600). */
+  accountsPath: string;
+  /** Legacy single-account credentials file (auto-migrated if present). */
   credentialsPath: string;
   dbPath: string;
   socketPath: string;
@@ -43,6 +46,7 @@ export function loadConfig(overrides?: Partial<WxclawConfig>): WxclawConfig {
   const stateDir = overrides?.stateDir ?? process.env.WXCLAW_STATE_DIR ?? DEFAULT_STATE_DIR;
   return {
     stateDir,
+    accountsPath: overrides?.accountsPath ?? path.join(stateDir, "accounts.json"),
     credentialsPath: overrides?.credentialsPath ?? path.join(stateDir, "credentials.json"),
     dbPath: overrides?.dbPath ?? path.join(stateDir, "wxclaw.sqlite"),
     socketPath: overrides?.socketPath ?? path.join(stateDir, "daemon.sock"),

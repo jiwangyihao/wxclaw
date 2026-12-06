@@ -57,7 +57,11 @@ export function sanitizeRawMessage(msg: WeixinMessage): string {
   return JSON.stringify(clone);
 }
 
-function resolveQuote(ref: RefMessage | undefined, store: WxclawStore): { quoteMsgId: string | null; quoteText: string | null } {
+function resolveQuote(
+  accountAlias: string,
+  ref: RefMessage | undefined,
+  store: WxclawStore,
+): { quoteMsgId: string | null; quoteText: string | null } {
   if (!ref) return { quoteMsgId: null, quoteText: null };
 
   const quoteMsgId = ref.svr_id ? String(ref.svr_id) : null;
@@ -83,7 +87,7 @@ function resolveQuote(ref: RefMessage | undefined, store: WxclawStore): { quoteM
   }
 
   if (parts.length === 0 && quoteMsgId) {
-    const resolved = store.getMessageTextByServerId(quoteMsgId);
+    const resolved = store.getMessageTextByServerId(accountAlias, quoteMsgId);
     if (resolved) parts.push(resolved);
   }
 
@@ -139,16 +143,16 @@ async function ensureUniqueFilePath(dir: string, fileName: string): Promise<stri
 }
 
 export async function processInboundMessage(params: {
+  accountAlias: string;
+  ilinkBotId: string;
   msg: WeixinMessage;
   config: WxclawConfig;
   store: WxclawStore;
-  botId?: string;
   abortSignal?: AbortSignal;
   log?: (level: "info" | "warn" | "error", msg: string) => void;
 }): Promise<MessageRecord | null> {
-  const { msg, config, store, log } = params;
+  const { accountAlias, ilinkBotId, msg, config, store, log } = params;
 
-  // Only process inbound user messages (skip bot echoes if server sends them)
   if (msg.message_type === MessageType.BOT) {
     return null;
   }
@@ -159,7 +163,7 @@ export async function processInboundMessage(params: {
   }
 
   const createdAtMs = msg.create_time_ms && msg.create_time_ms > 0 ? msg.create_time_ms : Date.now();
-  store.upsertPeerInbound(peerId, msg.context_token, createdAtMs);
+  store.upsertPeerInbound(accountAlias, peerId, msg.context_token, createdAtMs);
 
   const items = Array.isArray(msg.item_list) ? msg.item_list : [];
   const textParts: string[] = [];
@@ -168,7 +172,7 @@ export async function processInboundMessage(params: {
 
   for (const item of items) {
     if (item.ref_msg && !quoteMsgId && !quoteText) {
-      const q = resolveQuote(item.ref_msg, store);
+      const q = resolveQuote(accountAlias, item.ref_msg, store);
       quoteMsgId = q.quoteMsgId;
       quoteText = q.quoteText;
     }
@@ -183,6 +187,8 @@ export async function processInboundMessage(params: {
   const msgType = classifyMsgType(items);
 
   const insertResult = store.insertMessage({
+    account_alias: accountAlias,
+    ilink_bot_id: ilinkBotId,
     server_msg_id: serverMsgId,
     client_id: msg.client_id ?? null,
     direction: "inbound",
@@ -196,15 +202,15 @@ export async function processInboundMessage(params: {
   });
 
   if (!insertResult.inserted) {
-    return null; // Already processed duplicate server_msg_id
+    return null;
   }
 
   const msgSeq = insertResult.seq;
   const dateBucket = new Date(createdAtMs).toISOString().slice(0, 10);
+  const accountFolder = sanitizePathSegment(accountAlias, "main");
   const msgFolder = sanitizePathSegment(serverMsgId ?? `seq_${msgSeq}`, `seq_${msgSeq}`);
-  const targetDir = path.join(config.inboxDir, dateBucket, msgFolder);
+  const targetDir = path.join(config.inboxDir, accountFolder, dateBucket, msgFolder);
 
-  // Auto-download & decrypt all media attachments
   for (let idx = 0; idx < items.length; idx++) {
     const item = items[idx];
     if (
@@ -269,7 +275,7 @@ export async function processInboundMessage(params: {
       });
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
-      log?.("warn", `Attachment download failed seq=${msgSeq} kind=${kind}: ${errMsg}`);
+      log?.("warn", `[${accountAlias}] Attachment download failed seq=${msgSeq} kind=${kind}: ${errMsg}`);
       store.insertAttachment({
         msg_seq: msgSeq,
         kind,

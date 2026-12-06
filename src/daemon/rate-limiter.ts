@@ -10,32 +10,37 @@ export interface RateLimitSnapshot {
 
 export class RateLimitError extends Error {
   readonly retryAfterSec: number;
+  readonly accountAlias: string;
 
-  constructor(retryAfterSec: number, used: number, limit: number, windowSec: number) {
+  constructor(accountAlias: string, retryAfterSec: number, used: number, limit: number, windowSec: number) {
     super(
-      `Global outbound rate limit reached (${used}/${limit} in ${windowSec}s). Retry after ${retryAfterSec}s.`,
+      `Account '${accountAlias}' outbound rate limit reached (${used}/${limit} in ${windowSec}s). Retry after ${retryAfterSec}s.`,
     );
     this.name = "RateLimitError";
+    this.accountAlias = accountAlias;
     this.retryAfterSec = retryAfterSec;
   }
 }
 
 export class CircuitBreakerOpenError extends Error {
   readonly breaker: CircuitBreakerState;
+  readonly accountAlias: string;
 
-  constructor(breaker: CircuitBreakerState) {
+  constructor(accountAlias: string, breaker: CircuitBreakerState) {
     super(
-      `Risk-control circuit breaker is TRIPPED (${breaker.reason ?? "silent drop detected"}). Outbound sending is halted. Wait for cooldown and run 'wxclaw circuit-reset'.`,
+      `Account '${accountAlias}' risk-control circuit breaker is TRIPPED (${breaker.reason ?? "silent drop detected"}). Outbound sending is halted for this account. Wait for cooldown and run 'wxclaw circuit-reset --account ${accountAlias}'.`,
     );
     this.name = "CircuitBreakerOpenError";
+    this.accountAlias = accountAlias;
     this.breaker = breaker;
   }
 }
 
 /**
- * Single-daemon global outbound serializer + sliding-window rate limiter + persistent circuit breaker.
+ * Per-account outbound serializer + sliding-window rate limiter + persistent circuit breaker.
  */
 export class OutboundGuard {
+  readonly accountAlias: string;
   private readonly store: WxclawStore;
   private readonly maxPerWindow: number;
   private readonly windowMs: number;
@@ -44,18 +49,20 @@ export class OutboundGuard {
   private lastSendAtMs = 0;
 
   constructor(params: {
+    accountAlias: string;
     store: WxclawStore;
     maxPerWindow: number;
     windowMs: number;
     minIntervalMs: number;
   }) {
+    this.accountAlias = params.accountAlias;
     this.store = params.store;
     this.maxPerWindow = params.maxPerWindow;
     this.windowMs = params.windowMs;
     this.minIntervalMs = params.minIntervalMs;
   }
 
-  /** Serialize all outbound operations in strict FIFO order. */
+  /** Serialize all outbound operations for this account in strict FIFO order. */
   async enqueue<T>(fn: () => Promise<T>): Promise<T> {
     const prev = this.queueTail;
     let release!: () => void;
@@ -71,13 +78,13 @@ export class OutboundGuard {
   }
 
   getCircuitBreaker(): CircuitBreakerState {
-    return this.store.getCircuitBreaker();
+    return this.store.getCircuitBreaker(this.accountAlias);
   }
 
   assertCircuitClosed(): void {
-    const cb = this.store.getCircuitBreaker();
+    const cb = this.store.getCircuitBreaker(this.accountAlias);
     if (cb.tripped) {
-      throw new CircuitBreakerOpenError(cb);
+      throw new CircuitBreakerOpenError(this.accountAlias, cb);
     }
   }
 
@@ -89,17 +96,17 @@ export class OutboundGuard {
       last_agent: params.agent,
       last_peer: params.peer,
     };
-    this.store.setCircuitBreaker(state);
+    this.store.setCircuitBreaker(this.accountAlias, state);
     return state;
   }
 
   resetCircuitBreaker(): CircuitBreakerState {
-    this.store.resetCircuitBreaker();
-    return this.store.getCircuitBreaker();
+    this.store.resetCircuitBreaker(this.accountAlias);
+    return this.store.getCircuitBreaker(this.accountAlias);
   }
 
   getRateLimitSnapshot(nowMs = Date.now()): RateLimitSnapshot {
-    const timestamps = this.store.getRecentDeliveryTimestamps(this.windowMs, nowMs);
+    const timestamps = this.store.getRecentDeliveryTimestamps(this.accountAlias, this.windowMs, nowMs);
     const used = timestamps.length;
     const remaining = Math.max(0, this.maxPerWindow - used);
     let nextSlotMs = 0;
@@ -116,20 +123,18 @@ export class OutboundGuard {
   }
 
   /**
-   * Check capacity for `neededCount` consecutive sendmessage calls.
-   * If `wait` is false (default), throws RateLimitError immediately when insufficient slots remain.
-   * If `wait` is true, sleeps until enough sliding-window slots free up.
+   * Check capacity for `neededCount` consecutive sendmessage calls on this account.
    */
   async acquireCapacity(neededCount: number, opts?: { wait?: boolean }): Promise<void> {
     if (neededCount > this.maxPerWindow) {
       throw new Error(
-        `Single send requires ${neededCount} API calls which exceeds global window limit (${this.maxPerWindow} per ${Math.floor(this.windowMs / 1000)}s). Reduce files or text chunks.`,
+        `Single send requires ${neededCount} API calls which exceeds account '${this.accountAlias}' window limit (${this.maxPerWindow} per ${Math.floor(this.windowMs / 1000)}s). Reduce files or text chunks.`,
       );
     }
 
     while (true) {
       const now = Date.now();
-      const timestamps = this.store.getRecentDeliveryTimestamps(this.windowMs, now);
+      const timestamps = this.store.getRecentDeliveryTimestamps(this.accountAlias, this.windowMs, now);
       const remaining = Math.max(0, this.maxPerWindow - timestamps.length);
       if (remaining >= neededCount) {
         return;
@@ -142,6 +147,7 @@ export class OutboundGuard {
 
       if (!opts?.wait) {
         throw new RateLimitError(
+          this.accountAlias,
           retryAfterSec,
           timestamps.length,
           this.maxPerWindow,

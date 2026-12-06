@@ -1,17 +1,22 @@
+import fs from "node:fs/promises";
+import path from "node:path";
 import readline from "node:readline/promises";
 import QRCode from "qrcode";
 import type { WxclawConfig } from "../config.ts";
 import { fetchBotQrCode, pollQrCodeStatus } from "../protocol/client.ts";
 import {
   ensureStateDir,
-  getLocalTokenListSync,
-  loadCredentialsSync,
-  saveCredentialsAtomic,
+  getAllLocalTokenListSync,
+  loadAccountsSync,
+  sanitizeAlias,
+  upsertAccountAtomic,
 } from "../store/credentials.ts";
 import { ipcRequest } from "./ipc-client.ts";
 
 export interface LoginOptions {
   config: WxclawConfig;
+  account?: string;
+  setDefault?: boolean;
   timeoutSec?: number;
   json?: boolean;
   /** Optional custom PIN reader for automated tests */
@@ -21,10 +26,13 @@ export interface LoginOptions {
 export interface LoginResult {
   ok: boolean;
   status: "confirmed" | "binded_redirect" | "timeout" | "failed";
+  account?: string;
+  is_default?: boolean;
   ilink_bot_id?: string;
   ilink_user_id?: string;
   baseurl?: string;
   qr_png_path?: string;
+  qr_alias_png_path?: string;
   daemon_reloaded?: boolean;
   error?: string;
 }
@@ -46,28 +54,39 @@ async function promptPinFromTerminal(): Promise<string> {
 
 async function renderAndSaveQr(params: {
   qrContent: string;
-  pngPath: string;
+  primaryPngPath: string;
+  aliasPngPath?: string;
+  accountLabel?: string;
   jsonMode: boolean;
   refreshIndex: number;
 }): Promise<void> {
-  await QRCode.toFile(params.pngPath, params.qrContent, {
+  await QRCode.toFile(params.primaryPngPath, params.qrContent, {
     type: "png",
     width: 360,
     margin: 2,
     errorCorrectionLevel: "M",
   });
 
+  if (params.aliasPngPath && params.aliasPngPath !== params.primaryPngPath) {
+    await fs.copyFile(params.primaryPngPath, params.aliasPngPath);
+  }
+
   if (!params.jsonMode) {
     const ascii = await QRCode.toString(params.qrContent, { type: "terminal", small: true });
     console.log("");
+    const acctNote = params.accountLabel ? ` (account: ${params.accountLabel})` : "";
     if (params.refreshIndex > 1) {
-      console.log(`QR code refreshed (${params.refreshIndex}/${MAX_QR_REFRESHES}). Scan with WeChat:`);
+      console.log(`QR code refreshed (${params.refreshIndex}/${MAX_QR_REFRESHES})${acctNote}. Scan with WeChat:`);
     } else {
-      console.log("Scan this QR code with WeChat to bind ClawBot:");
+      console.log(`Scan this QR code with WeChat to bind ClawBot${acctNote}:`);
     }
     console.log(ascii);
     console.log(`QR URL: ${params.qrContent}`);
-    console.log(`QR PNG: ${params.pngPath}`);
+    if (params.aliasPngPath && params.aliasPngPath !== params.primaryPngPath) {
+      console.log(`QR PNG: ${params.aliasPngPath} (also copied to ${params.primaryPngPath})`);
+    } else {
+      console.log(`QR PNG: ${params.primaryPngPath}`);
+    }
     console.log("");
   }
 }
@@ -87,7 +106,7 @@ async function notifyDaemonReload(socketPath: string): Promise<boolean> {
 }
 
 /**
- * Interactive QR login aligned with iLink 3.0 protocol (handles all 8 QR poll statuses).
+ * Interactive multi-account QR login aligned with iLink 3.0 protocol (handles all 8 QR poll statuses).
  */
 export async function runQrLogin(opts: LoginOptions): Promise<LoginResult> {
   const { config } = opts;
@@ -96,8 +115,17 @@ export async function runQrLogin(opts: LoginOptions): Promise<LoginResult> {
   const jsonMode = Boolean(opts.json);
   const readPin = opts.promptVerifyCode ?? promptPinFromTerminal;
 
+  const requestedAlias = opts.account?.trim() ? sanitizeAlias(opts.account) : undefined;
+  const aliasPngPath = requestedAlias
+    ? path.join(config.stateDir, `login-qr-${requestedAlias}.png`)
+    : undefined;
+
   await ensureStateDir(config.stateDir);
-  const localTokenList = getLocalTokenListSync(config.credentialsPath);
+  const localTokenList = getAllLocalTokenListSync(
+    config.accountsPath,
+    config.credentialsPath,
+    requestedAlias,
+  );
 
   let refreshCount = 1;
   let pollBaseUrl = config.apiBaseUrl;
@@ -112,7 +140,9 @@ export async function runQrLogin(opts: LoginOptions): Promise<LoginResult> {
 
   await renderAndSaveQr({
     qrContent: qr.qrcode_img_content,
-    pngPath: config.loginQrPngPath,
+    primaryPngPath: config.loginQrPngPath,
+    aliasPngPath,
+    accountLabel: requestedAlias,
     jsonMode,
     refreshIndex: refreshCount,
   });
@@ -150,7 +180,6 @@ export async function runQrLogin(opts: LoginOptions): Promise<LoginResult> {
 
     if (st === "scaned") {
       if (verifyCode) {
-        // Per protocol 3.0: digits accepted, drop stored digits so later polls omit verify_code
         verifyCode = undefined;
       }
       if (!scannedNotified && !jsonMode) {
@@ -166,7 +195,9 @@ export async function runQrLogin(opts: LoginOptions): Promise<LoginResult> {
         return {
           ok: false,
           status: "failed",
+          account: requestedAlias,
           qr_png_path: config.loginQrPngPath,
+          ...(aliasPngPath ? { qr_alias_png_path: aliasPngPath } : {}),
           error: "Empty verify_code entered",
         };
       }
@@ -181,7 +212,9 @@ export async function runQrLogin(opts: LoginOptions): Promise<LoginResult> {
         return {
           ok: false,
           status: "failed",
+          account: requestedAlias,
           qr_png_path: config.loginQrPngPath,
+          ...(aliasPngPath ? { qr_alias_png_path: aliasPngPath } : {}),
           error: `QR code ${st} after ${MAX_QR_REFRESHES} attempts. Please run 'wxclaw login' again.`,
         };
       }
@@ -193,7 +226,9 @@ export async function runQrLogin(opts: LoginOptions): Promise<LoginResult> {
       });
       await renderAndSaveQr({
         qrContent: qr.qrcode_img_content,
-        pngPath: config.loginQrPngPath,
+        primaryPngPath: config.loginQrPngPath,
+        aliasPngPath,
+        accountLabel: requestedAlias,
         jsonMode,
         refreshIndex: refreshCount,
       });
@@ -201,15 +236,22 @@ export async function runQrLogin(opts: LoginOptions): Promise<LoginResult> {
     }
 
     if (st === "binded_redirect") {
-      const existing = loadCredentialsSync(config.credentialsPath);
+      const accounts = loadAccountsSync(config.accountsPath, config.credentialsPath);
+      const matched =
+        (requestedAlias ? accounts.find((a) => a.alias === requestedAlias) : undefined) ??
+        accounts.find((a) => a.is_default) ??
+        accounts[0];
       const reloaded = await notifyDaemonReload(config.socketPath);
       return {
         ok: true,
         status: "binded_redirect",
-        ilink_bot_id: existing?.ilink_bot_id,
-        ilink_user_id: existing?.ilink_user_id,
-        baseurl: existing?.baseurl,
+        account: matched?.alias ?? requestedAlias,
+        is_default: matched?.is_default,
+        ilink_bot_id: matched?.ilink_bot_id,
+        ilink_user_id: matched?.ilink_user_id,
+        baseurl: matched?.baseurl,
         qr_png_path: config.loginQrPngPath,
+        ...(aliasPngPath ? { qr_alias_png_path: aliasPngPath } : {}),
         daemon_reloaded: reloaded,
       };
     }
@@ -219,27 +261,47 @@ export async function runQrLogin(opts: LoginOptions): Promise<LoginResult> {
         return {
           ok: false,
           status: "failed",
+          account: requestedAlias,
           qr_png_path: config.loginQrPngPath,
+          ...(aliasPngPath ? { qr_alias_png_path: aliasPngPath } : {}),
           error: "Server returned confirmed status without bot_token or ilink_bot_id",
         };
       }
 
-      const saved = await saveCredentialsAtomic(config.credentialsPath, {
-        bot_token: statusResp.bot_token,
-        ilink_bot_id: statusResp.ilink_bot_id,
-        baseurl: statusResp.baseurl?.trim() || config.apiBaseUrl,
-        ilink_user_id: statusResp.ilink_user_id?.trim() || "",
+      const saved = await upsertAccountAtomic({
+        accountsPath: config.accountsPath,
+        legacyCredentialsPath: config.credentialsPath,
+        alias: requestedAlias,
+        setDefault: Boolean(opts.setDefault),
+        creds: {
+          bot_token: statusResp.bot_token,
+          ilink_bot_id: statusResp.ilink_bot_id,
+          baseurl: statusResp.baseurl?.trim() || config.apiBaseUrl,
+          ilink_user_id: statusResp.ilink_user_id?.trim() || "",
+        },
       });
+
+      const finalAliasPngPath = path.join(config.stateDir, `login-qr-${saved.alias}.png`);
+      if (finalAliasPngPath !== config.loginQrPngPath) {
+        try {
+          await fs.copyFile(config.loginQrPngPath, finalAliasPngPath);
+        } catch {
+          // Non-fatal
+        }
+      }
 
       const reloaded = await notifyDaemonReload(config.socketPath);
 
       return {
         ok: true,
         status: "confirmed",
+        account: saved.alias,
+        is_default: saved.is_default,
         ilink_bot_id: saved.ilink_bot_id,
         ilink_user_id: saved.ilink_user_id,
         baseurl: saved.baseurl,
         qr_png_path: config.loginQrPngPath,
+        qr_alias_png_path: finalAliasPngPath,
         daemon_reloaded: reloaded,
       };
     }
@@ -248,7 +310,9 @@ export async function runQrLogin(opts: LoginOptions): Promise<LoginResult> {
   return {
     ok: false,
     status: "timeout",
+    account: requestedAlias,
     qr_png_path: config.loginQrPngPath,
+    ...(aliasPngPath ? { qr_alias_png_path: aliasPngPath } : {}),
     error: `Login timed out after ${timeoutSec}s waiting for QR scan/confirmation.`,
   };
 }

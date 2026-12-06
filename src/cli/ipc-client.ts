@@ -54,6 +54,7 @@ export async function ipcRequest<T = unknown>(params: {
 
 export async function ipcWatchStream(params: {
   socketPath: string;
+  account?: string;
   cursor?: string;
   signal?: AbortSignal;
   onLine: (line: string) => void;
@@ -62,8 +63,11 @@ export async function ipcWatchStream(params: {
     throw new DaemonUnavailableError(params.socketPath);
   }
 
-  const qs = params.cursor ? `?cursor=${encodeURIComponent(params.cursor)}` : "";
-  const res = await fetch(`http://wxclaw.local/v1/watch${qs}`, {
+  const qs = new URLSearchParams();
+  if (params.account) qs.set("account", params.account);
+  if (params.cursor) qs.set("cursor", params.cursor);
+  const queryStr = qs.toString() ? `?${qs.toString()}` : "";
+  const res = await fetch(`http://wxclaw.local/v1/watch${queryStr}`, {
     unix: params.socketPath,
     method: "GET",
     signal: params.signal,

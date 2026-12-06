@@ -231,3 +231,15 @@ export interface Credentials {
   /** Up to 10 most recent bot tokens for local_token_list on re-login. */
   local_token_history?: string[];
 }
+
+export interface AccountCredentials extends Credentials {
+  /** User-friendly unique account alias (e.g. "main", "work"). */
+  alias: string;
+  /** Whether this account is the default account when --account is omitted. */
+  is_default: boolean;
+}
+
+export interface AccountsStoreFile {
+  version: 2;
+  accounts: AccountCredentials[];
+}
