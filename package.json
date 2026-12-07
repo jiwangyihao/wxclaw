@@ -1,6 +1,6 @@
 {
   "name": "wxclaw",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Shared multi-account WeChat ClawBot (iLink 3.0) daemon and unified multi-agent CLI",
   "license": "MPL-2.0",
   "type": "module",

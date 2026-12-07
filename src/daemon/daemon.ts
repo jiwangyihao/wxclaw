@@ -27,8 +27,12 @@ import {
   type CircuitBreakerState,
   type MessageRecord,
   type PeerPublicStatus,
+  type PushTokenPublic,
+  type PushTokenScope,
+  type SendPriority,
 } from "../store/db.ts";
 import { processInboundMessage } from "./inbound.ts";
+import { PushHttpServer, type PushHttpStatus } from "./push-http.ts";
 import {
   CircuitBreakerOpenError,
   OutboundGuard,
@@ -81,6 +85,7 @@ export interface DaemonStatusPayload {
   stats: AccountStats;
   last_poll_at_ms: number | null;
   last_poll_error: string | null;
+  push_http: PushHttpStatus;
 }
 
 export interface SendRequestPayload {
@@ -91,6 +96,7 @@ export interface SendRequestPayload {
   agent?: string;
   wait?: boolean;
   no_wait?: boolean;
+  priority?: SendPriority;
 }
 
 export interface SentItemResult {
@@ -171,6 +177,7 @@ class AccountWorker {
       accountAlias: params.credentials.alias,
       store: params.store,
       maxPerWindow: params.config.rateLimitMax,
+      urgentReserve: params.config.rateLimitUrgentReserve,
       windowMs: params.config.rateLimitWindowMs,
       minIntervalMs: params.config.minSendIntervalMs,
     });
@@ -357,6 +364,7 @@ class AccountWorker {
 export class WxclawDaemon {
   readonly config: WxclawConfig;
   readonly store: WxclawStore;
+  readonly pushHttp: PushHttpServer;
 
   private server: ReturnType<typeof Bun.serve> | null = null;
   private workers = new Map<string, AccountWorker>();
@@ -382,6 +390,12 @@ export class WxclawDaemon {
           console.log(line);
         }
       });
+    this.pushHttp = new PushHttpServer({
+      config: this.config,
+      store: this.store,
+      handleSend: (req) => this.handleSend(req),
+      log: this.logFn,
+    });
   }
 
   private getDefaultWorker(): AccountWorker | null {
@@ -429,10 +443,15 @@ export class WxclawDaemon {
       ? filteredAccounts[0] ?? null
       : (allAccounts.find((a) => a.is_default) ?? allAccounts[0] ?? null);
 
+    const normalLimit = Math.max(0, this.config.rateLimitMax - this.config.rateLimitUrgentReserve);
     const emptyRateLimit: RateLimitSnapshot = {
       used: 0,
       limit: this.config.rateLimitMax,
       remaining: this.config.rateLimitMax,
+      urgent_reserve: this.config.rateLimitUrgentReserve,
+      normal_limit: normalLimit,
+      normal_remaining: normalLimit,
+      urgent_remaining: this.config.rateLimitMax,
       window_sec: Math.floor(this.config.rateLimitWindowMs / 1000),
       next_slot_in_sec: 0,
     };
@@ -459,6 +478,7 @@ export class WxclawDaemon {
       stats: accountFilter ? this.store.getStats(accountFilter) : this.store.getStats(),
       last_poll_at_ms: focus?.last_poll_at_ms ?? null,
       last_poll_error: focus?.last_poll_error ?? null,
+      push_http: this.pushHttp.getStatus(),
     };
   }
 
@@ -486,12 +506,28 @@ export class WxclawDaemon {
       // Ignore on non-POSIX
     }
 
+    try {
+      this.pushHttp.start();
+    } catch (err) {
+      this.server.stop(true);
+      this.server = null;
+      if (fs.existsSync(this.config.socketPath)) {
+        try {
+          fs.unlinkSync(this.config.socketPath);
+        } catch {
+          // Ignore
+        }
+      }
+      throw err;
+    }
+
     this.logFn("info", `wxclaw daemon listening on ${this.config.socketPath}`);
     await this.reloadCredentials();
   }
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.pushHttp.stop();
     await Promise.all([...this.workers.values()].map((w) => w.stop({ sendNotifyStop: true })));
     this.workers.clear();
 
@@ -846,177 +882,215 @@ export class WxclawDaemon {
     const totalItems = textChunks.length + filePaths.length;
     const creds = worker.credentials;
     const apiBaseUrl = creds.baseurl || this.config.apiBaseUrl;
+    const priority: SendPriority = req.priority === "urgent" ? "urgent" : "normal";
+    const shouldWait = Boolean(req.wait) && !req.no_wait;
 
     try {
-      return await worker.guard.enqueue(async () => {
-        // 1. Per-account circuit breaker check
-        worker.guard.assertCircuitClosed();
+      while (true) {
+        const outcome = await worker.guard.enqueue<
+          { kind: "wait"; waitMs: number } | { kind: "done"; response: { status: number; body: SendResponsePayload } }
+        >(
+          async () => {
+            // 1. Per-account circuit breaker check
+            worker.guard.assertCircuitClosed();
 
-        // 2. Re-check peer window inside mutex (in case token updated or expired)
-        const target = this.resolveTargetAccountAndPeer({
-          explicitAccount: worker.alias,
-          explicitTo: resolved.peerId,
-        });
+            // 2. Re-check peer window inside mutex (in case token updated or expired)
+            const target = this.resolveTargetAccountAndPeer({
+              explicitAccount: worker.alias,
+              explicitTo: resolved.peerId,
+            });
 
-        // 3. Per-account sliding-window rate limit check
-        const shouldWait = Boolean(req.wait) && !req.no_wait;
-        await worker.guard.acquireCapacity(totalItems, { wait: shouldWait });
+            // 3. Per-account priority-aware sliding-window rate limit check
+            const cap = worker.guard.checkCapacity(totalItems, { priority });
+            if (!cap.ok) {
+              if (!shouldWait) {
+                throw new RateLimitError(
+                  worker.alias,
+                  cap.retryAfterSec,
+                  cap.used,
+                  cap.limit,
+                  Math.floor(this.config.rateLimitWindowMs / 1000),
+                  priority,
+                  this.config.rateLimitMax,
+                );
+              }
+              // Release the mutex while waiting so urgent sends are never blocked behind a sleeping normal send
+              return { kind: "wait", waitMs: cap.waitMs };
+            }
 
-        const itemsSent: SentItemResult[] = [];
+            const itemsSent: SentItemResult[] = [];
 
-        // 4. Send TEXT chunks first (1 item per sendmessage request)
-        for (const chunk of textChunks) {
-          await worker.guard.waitMinInterval();
-          const clientId = generateClientId(worker.alias);
-          const item: MessageItem = {
-            type: MessageItemType.TEXT,
-            text_item: { text: chunk },
-          };
+            // 4. Send TEXT chunks first (1 item per sendmessage request)
+            for (const chunk of textChunks) {
+              await worker.guard.waitMinInterval();
+              const clientId = generateClientId(worker.alias);
+              const item: MessageItem = {
+                type: MessageItemType.TEXT,
+                text_item: { text: chunk },
+              };
 
-          const result = await this.dispatchSingleItem({
-            worker,
-            apiBaseUrl,
-            token: creds.bot_token,
-            peerId: target.peerId,
-            contextToken: target.contextToken,
-            agentName,
-            clientId,
-            itemTypeLabel: "text",
-            item,
-            textForRecord: chunk,
-            filePath: null,
-          });
+              const result = await this.dispatchSingleItem({
+                worker,
+                apiBaseUrl,
+                token: creds.bot_token,
+                peerId: target.peerId,
+                contextToken: target.contextToken,
+                agentName,
+                clientId,
+                itemTypeLabel: "text",
+                item,
+                textForRecord: chunk,
+                filePath: null,
+              });
 
-          if (!result.ok) {
-            return {
-              status: result.httpStatus,
-              body: {
-                ok: false,
-                error_code: result.errorCode,
-                error: result.error,
-                account: worker.alias,
-                peer_id: target.peerId,
-                delivery_status: result.deliveryStatus,
-                window_remaining_sec: target.windowRemainingSec,
-                items_sent: itemsSent,
-              },
-            };
-          }
+              if (!result.ok) {
+                return {
+                  kind: "done",
+                  response: {
+                    status: result.httpStatus,
+                    body: {
+                      ok: false,
+                      error_code: result.errorCode,
+                      error: result.error,
+                      account: worker.alias,
+                      peer_id: target.peerId,
+                      delivery_status: result.deliveryStatus,
+                      window_remaining_sec: target.windowRemainingSec,
+                      items_sent: itemsSent,
+                    },
+                  },
+                };
+              }
 
-          itemsSent.push({
-            type: "text",
-            client_id: clientId,
-            server_message_id: result.serverMessageId,
-          });
-        }
+              itemsSent.push({
+                type: "text",
+                client_id: clientId,
+                server_message_id: result.serverMessageId,
+              });
+            }
 
-        // 5. Upload & send each FILE as its own separate sendmessage request
-        for (const fp of filePaths) {
-          await worker.guard.waitMinInterval();
-          const uploaded = await uploadFileToCdn({
-            apiBaseUrl,
-            cdnBaseUrl: this.config.cdnBaseUrl,
-            token: creds.bot_token,
-            toUserId: target.peerId,
-            filePath: fp,
-            maxBytes: this.config.outboundHardMaxBytes,
-            routeTag: this.config.routeTag,
-          });
+            // 5. Upload & send each FILE as its own separate sendmessage request
+            for (const fp of filePaths) {
+              await worker.guard.waitMinInterval();
+              const uploaded = await uploadFileToCdn({
+                apiBaseUrl,
+                cdnBaseUrl: this.config.cdnBaseUrl,
+                token: creds.bot_token,
+                toUserId: target.peerId,
+                filePath: fp,
+                maxBytes: this.config.outboundHardMaxBytes,
+                routeTag: this.config.routeTag,
+              });
 
-          const clientId = generateClientId(worker.alias);
-          let item: MessageItem;
-          if (uploaded.category.kind === "image") {
-            item = {
-              type: MessageItemType.IMAGE,
-              image_item: {
-                media: {
-                  encrypt_query_param: uploaded.downloadEncryptedQueryParam,
-                  aes_key: uploaded.aesKeyWireBase64,
-                  encrypt_type: 1,
-                },
-                mid_size: uploaded.fileSizeCiphertext,
-              },
-            };
-          } else if (uploaded.category.kind === "video") {
-            item = {
-              type: MessageItemType.VIDEO,
-              video_item: {
-                media: {
-                  encrypt_query_param: uploaded.downloadEncryptedQueryParam,
-                  aes_key: uploaded.aesKeyWireBase64,
-                  encrypt_type: 1,
-                },
-                video_size: uploaded.fileSizeCiphertext,
-              },
-            };
-          } else {
-            item = {
-              type: MessageItemType.FILE,
-              file_item: {
-                media: {
-                  encrypt_query_param: uploaded.downloadEncryptedQueryParam,
-                  aes_key: uploaded.aesKeyWireBase64,
-                  encrypt_type: 1,
-                },
+              const clientId = generateClientId(worker.alias);
+              let item: MessageItem;
+              if (uploaded.category.kind === "image") {
+                item = {
+                  type: MessageItemType.IMAGE,
+                  image_item: {
+                    media: {
+                      encrypt_query_param: uploaded.downloadEncryptedQueryParam,
+                      aes_key: uploaded.aesKeyWireBase64,
+                      encrypt_type: 1,
+                    },
+                    mid_size: uploaded.fileSizeCiphertext,
+                  },
+                };
+              } else if (uploaded.category.kind === "video") {
+                item = {
+                  type: MessageItemType.VIDEO,
+                  video_item: {
+                    media: {
+                      encrypt_query_param: uploaded.downloadEncryptedQueryParam,
+                      aes_key: uploaded.aesKeyWireBase64,
+                      encrypt_type: 1,
+                    },
+                    video_size: uploaded.fileSizeCiphertext,
+                  },
+                };
+              } else {
+                item = {
+                  type: MessageItemType.FILE,
+                  file_item: {
+                    media: {
+                      encrypt_query_param: uploaded.downloadEncryptedQueryParam,
+                      aes_key: uploaded.aesKeyWireBase64,
+                      encrypt_type: 1,
+                    },
+                    file_name: uploaded.fileName,
+                    len: String(uploaded.fileSize),
+                  },
+                };
+              }
+
+              const result = await this.dispatchSingleItem({
+                worker,
+                apiBaseUrl,
+                token: creds.bot_token,
+                peerId: target.peerId,
+                contextToken: target.contextToken,
+                agentName,
+                clientId,
+                itemTypeLabel: uploaded.category.kind,
+                item,
+                textForRecord: `[${uploaded.category.kind}: ${uploaded.fileName}]`,
+                filePath: fp,
+              });
+
+              if (!result.ok) {
+                return {
+                  kind: "done",
+                  response: {
+                    status: result.httpStatus,
+                    body: {
+                      ok: false,
+                      error_code: result.errorCode,
+                      error: result.error,
+                      account: worker.alias,
+                      peer_id: target.peerId,
+                      delivery_status: result.deliveryStatus,
+                      window_remaining_sec: target.windowRemainingSec,
+                      items_sent: itemsSent,
+                    },
+                  },
+                };
+              }
+
+              itemsSent.push({
+                type: uploaded.category.kind,
+                client_id: clientId,
+                server_message_id: result.serverMessageId,
                 file_name: uploaded.fileName,
-                len: String(uploaded.fileSize),
-              },
-            };
-          }
+                size_bytes: uploaded.fileSize,
+              });
+            }
 
-          const result = await this.dispatchSingleItem({
-            worker,
-            apiBaseUrl,
-            token: creds.bot_token,
-            peerId: target.peerId,
-            contextToken: target.contextToken,
-            agentName,
-            clientId,
-            itemTypeLabel: uploaded.category.kind,
-            item,
-            textForRecord: `[${uploaded.category.kind}: ${uploaded.fileName}]`,
-            filePath: fp,
-          });
-
-          if (!result.ok) {
+            const lastSent = itemsSent[itemsSent.length - 1];
             return {
-              status: result.httpStatus,
-              body: {
-                ok: false,
-                error_code: result.errorCode,
-                error: result.error,
-                account: worker.alias,
-                peer_id: target.peerId,
-                delivery_status: result.deliveryStatus,
-                window_remaining_sec: target.windowRemainingSec,
-                items_sent: itemsSent,
+              kind: "done",
+              response: {
+                status: 200,
+                body: {
+                  ok: true,
+                  account: worker.alias,
+                  peer_id: target.peerId,
+                  delivery_status: "delivered",
+                  window_remaining_sec: target.windowRemainingSec,
+                  server_message_id: lastSent?.server_message_id,
+                  items_sent: itemsSent,
+                },
               },
             };
-          }
-
-          itemsSent.push({
-            type: uploaded.category.kind,
-            client_id: clientId,
-            server_message_id: result.serverMessageId,
-            file_name: uploaded.fileName,
-            size_bytes: uploaded.fileSize,
-          });
-        }
-
-        const lastSent = itemsSent[itemsSent.length - 1];
-        return {
-          status: 200,
-          body: {
-            ok: true,
-            account: worker.alias,
-            peer_id: target.peerId,
-            delivery_status: "delivered",
-            window_remaining_sec: target.windowRemainingSec,
-            server_message_id: lastSent?.server_message_id,
-            items_sent: itemsSent,
           },
-        };
-      });
+          { priority },
+        );
+
+        if (outcome.kind === "wait") {
+          await new Promise((r) => setTimeout(r, outcome.waitMs));
+          continue;
+        }
+        return outcome.response;
+      }
     } catch (err) {
       if (err instanceof CircuitBreakerOpenError) {
         return {
@@ -1355,6 +1429,177 @@ export class WxclawDaemon {
         const payload = (await req.json()) as SendRequestPayload;
         const result = await this.handleSend(payload);
         return jsonResponse(result.body, result.status);
+      }
+
+      if (req.method === "POST" && pathname === "/v1/tokens") {
+        const payload = (await req.json()) as {
+          account?: string;
+          to?: string;
+          ttl_ms?: number;
+          max_uses?: number | null;
+          priority?: SendPriority;
+          scopes?: PushTokenScope[];
+          label?: string;
+        };
+
+        const explicitAccount = payload.account?.trim();
+        const worker = explicitAccount ? this.workers.get(explicitAccount) : this.getDefaultWorker();
+        if (!worker) {
+          return jsonResponse(
+            {
+              ok: false,
+              error_code: explicitAccount ? "account_not_found" : "awaiting_login",
+              error: explicitAccount
+                ? `Account '${explicitAccount}' is not bound.`
+                : "No bound WeChat account available.",
+            },
+            explicitAccount ? 404 : 503,
+          );
+        }
+
+        let peerId = payload.to?.trim() || worker.credentials.ilink_user_id?.trim() || "";
+        if (!peerId) {
+          const peers = this.store.listRawPeers(worker.alias);
+          const ownerPeer = peers.find((p) => p.is_owner === 1);
+          if (ownerPeer) {
+            peerId = ownerPeer.peer_id;
+          } else if (peers.length === 1) {
+            peerId = peers[0].peer_id;
+          }
+        }
+        if (!peerId) {
+          return jsonResponse(
+            {
+              ok: false,
+              error_code: "no_peer_bound",
+              error: `No target peer_id resolved for account '${worker.alias}'. Specify --to <peer_id>.`,
+            },
+            400,
+          );
+        }
+
+        const ttlMs = payload.ttl_ms ?? this.config.pushTokenDefaultTtlMs;
+        if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+          return jsonResponse(
+            { ok: false, error_code: "invalid_args", error: "ttl_ms must be a positive number." },
+            400,
+          );
+        }
+        if (ttlMs > this.config.pushTokenMaxTtlMs) {
+          return jsonResponse(
+            {
+              ok: false,
+              error_code: "ttl_exceeds_max",
+              error: `Requested TTL (${Math.ceil(ttlMs / 1000)}s) exceeds maximum allowed (${Math.floor(this.config.pushTokenMaxTtlMs / 1000)}s).`,
+            },
+            400,
+          );
+        }
+
+        const priority: SendPriority =
+          payload.priority === "urgent" ? "urgent" : payload.priority === undefined || payload.priority === "normal" ? "normal" : (() => {
+            throw Object.assign(new Error(`Invalid priority '${String(payload.priority)}'. Use 'normal' or 'urgent'.`), { httpStatus: 400 });
+          })();
+
+        const rawScopes = payload.scopes ?? ["send_text", "send_file"];
+        const validScopes: PushTokenScope[] = [];
+        for (const s of rawScopes) {
+          if (s !== "send_text" && s !== "send_file") {
+            return jsonResponse(
+              {
+                ok: false,
+                error_code: "invalid_args",
+                error: `Invalid scope '${String(s)}'. Allowed scopes: send_text, send_file.`,
+              },
+              400,
+            );
+          }
+          if (!validScopes.includes(s)) validScopes.push(s);
+        }
+        if (validScopes.length === 0) {
+          return jsonResponse(
+            { ok: false, error_code: "invalid_args", error: "At least one scope (send_text, send_file) is required." },
+            400,
+          );
+        }
+
+        const created = this.store.createPushToken({
+          account_alias: worker.alias,
+          peer_id: peerId,
+          scopes: validScopes,
+          priority,
+          max_uses: payload.max_uses,
+          ttl_ms: ttlMs,
+          label: payload.label,
+        });
+
+        const urlInfo = this.pushHttp.getPushUrlInfo();
+        const bestUrl = urlInfo.tailscale_push_url ?? urlInfo.push_url ?? `http://127.0.0.1:${this.config.pushHttpPort}/v1/push`;
+        const curlExample = validScopes.includes("send_file")
+          ? `curl -fsS -X POST -H "Authorization: Bearer ${created.token}" -F "file=@/path/to/qr.png" -F "text=请扫码登录" "${bestUrl}"`
+          : `curl -fsS -X POST -H "Authorization: Bearer ${created.token}" -H "Content-Type: application/json" -d '{"text":"hello"}' "${bestUrl}"`;
+
+        this.logFn(
+          "info",
+          `[${worker.alias}] Created push token ${created.record.token_id} (peer=${peerId}, priority=${priority}, max_uses=${created.record.max_uses ?? "unlimited"}, expires=${created.record.expires_at}, label=${created.record.label || "-"})`,
+        );
+
+        return jsonResponse(
+          {
+            ok: true,
+            token_id: created.record.token_id,
+            token: created.token,
+            account: created.record.account,
+            peer_id: created.record.peer_id,
+            scopes: created.record.scopes,
+            priority: created.record.priority,
+            max_uses: created.record.max_uses,
+            uses_remaining: created.record.uses_remaining,
+            expires_at_ms: created.record.expires_at_ms,
+            expires_at: created.record.expires_at,
+            label: created.record.label,
+            push_url: urlInfo.push_url,
+            tailscale_push_url: urlInfo.tailscale_push_url,
+            push_urls: urlInfo.push_urls,
+            curl_example: curlExample,
+          },
+          200,
+        );
+      }
+
+      if (req.method === "GET" && pathname === "/v1/tokens") {
+        const account = url.searchParams.get("account")?.trim() || undefined;
+        const includeInactive =
+          url.searchParams.get("all") === "1" || url.searchParams.get("all") === "true";
+        const tokens: PushTokenPublic[] = this.store.listPushTokens({ account, includeInactive });
+        return jsonResponse(
+          {
+            ok: true,
+            account: account ?? null,
+            tokens,
+          },
+          200,
+        );
+      }
+
+      if (req.method === "POST" && pathname === "/v1/tokens/revoke") {
+        const payload = (await req.json()) as { token_id?: string };
+        const tokenId = payload.token_id?.trim();
+        if (!tokenId) {
+          return jsonResponse(
+            { ok: false, error_code: "invalid_args", error: "token_id is required." },
+            400,
+          );
+        }
+        const revoked = this.store.revokePushToken(tokenId);
+        if (!revoked) {
+          return jsonResponse(
+            { ok: false, error_code: "token_not_found", error: `Push token not found: ${tokenId}` },
+            404,
+          );
+        }
+        this.logFn("info", `[${revoked.account}] Revoked push token ${revoked.token_id}`);
+        return jsonResponse({ ok: true, token: revoked }, 200);
       }
 
       if (req.method === "GET" && pathname === "/v1/inbox") {

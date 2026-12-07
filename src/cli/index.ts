@@ -12,7 +12,14 @@ import {
   removeAccountAtomic,
   setDefaultAccountAtomic,
 } from "../store/credentials.ts";
-import { WxclawStore, type FileEntry, type MessageRecord } from "../store/db.ts";
+import {
+  WxclawStore,
+  type FileEntry,
+  type MessageRecord,
+  type PushTokenPublic,
+  type PushTokenScope,
+  type SendPriority,
+} from "../store/db.ts";
 import { DaemonUnavailableError, ipcRequest, ipcWatchStream } from "./ipc-client.ts";
 import { runQrLogin } from "./login.ts";
 
@@ -106,15 +113,36 @@ function getStringListFlag(flags: ParsedArgs["flags"], key: string): string[] {
   return [];
 }
 
+function parseDurationMs(raw: string): number {
+  const trimmed = raw.trim();
+  const rel = /^(\d+)(ms|s|m|h|d)$/i.exec(trimmed);
+  if (rel) {
+    const num = Number.parseInt(rel[1], 10);
+    const unit = rel[2].toLowerCase();
+    const mult =
+      unit === "ms"
+        ? 1
+        : unit === "s"
+          ? 1_000
+          : unit === "m"
+            ? 60_000
+            : unit === "h"
+              ? 3_600_000
+              : 86_400_000;
+    return num * mult;
+  }
+  if (/^\d+$/.test(trimmed)) {
+    return Number.parseInt(trimmed, 10) * 1_000;
+  }
+  throw new Error(`Invalid duration '${raw}' (use e.g. 60s, 10m, 2h, 1d)`);
+}
+
 function parseDurationToSinceMs(raw: string | undefined): number | undefined {
   if (!raw?.trim()) return undefined;
   const trimmed = raw.trim();
   const rel = /^(\d+)(s|m|h|d)$/i.exec(trimmed);
   if (rel) {
-    const num = Number.parseInt(rel[1], 10);
-    const unit = rel[2].toLowerCase();
-    const mult = unit === "s" ? 1_000 : unit === "m" ? 60_000 : unit === "h" ? 3_600_000 : 86_400_000;
-    return Date.now() - num * mult;
+    return Date.now() - parseDurationMs(trimmed);
   }
   const parsedDate = Date.parse(trimmed);
   if (Number.isFinite(parsedDate)) return parsedDate;
@@ -139,7 +167,10 @@ Usage:
   wxclaw files [--account <alias>] [--limit N] [--peer <id>] [--since 24h] [--json]
   wxclaw ack [--account <alias>] --cursor <agent> --up-to <id_or_seq> [--json]
   wxclaw watch [--account <alias>] [--cursor <agent>] [--json|--jsonl]
-  wxclaw send [--account <alias>] [--to <peer_id>] [--text "..."] [--stdin] [--file /abs/path]... [--agent <name>] [--wait|--no-wait] [--json]
+  wxclaw send [--account <alias>] [--to <peer_id>] [--text "..."] [--stdin] [--file /abs/path]... [--agent <name>] [--priority normal|urgent] [--wait|--no-wait] [--json]
+  wxclaw token create [--account <alias>] [--to <peer_id>] [--ttl 10m] [--max-uses 5] [--priority normal|urgent] [--scope send_text,send_file] [--label <name>] [--json]
+  wxclaw token list [--account <alias>] [--all] [--json]
+  wxclaw token revoke <token_id> [--json]
   wxclaw circuit-reset [--account <alias>] [--all] [--json]
   wxclaw daemon
 `);
@@ -167,9 +198,14 @@ function formatMessageHuman(m: MessageRecord): string {
 function formatAccountHuman(a: AccountStatusPayload): string {
   const defTag = a.is_default ? " [default]" : "";
   const cb = a.circuit_breaker.tripped ? `TRIPPED (${a.circuit_breaker.reason})` : "closed";
+  const rl = a.rate_limit;
+  const reserveNote =
+    rl.urgent_reserve > 0
+      ? ` (normal_rem=${rl.normal_remaining}, urgent_rem=${rl.urgent_remaining}, reserve=${rl.urgent_reserve})`
+      : "";
   const lines = [
     `- ${a.alias}${defTag}: state=${a.state} bot=${a.ilink_bot_id} owner=${a.owner_user_id || "-"}`,
-    `    rate_limit=${a.rate_limit.used}/${a.rate_limit.limit} (${a.rate_limit.window_sec}s) circuit=${cb} msgs=${a.stats.messages_count} (in=${a.stats.inbound_count}, out=${a.stats.outbound_count}, files=${a.stats.attachments_count})`,
+    `    rate_limit=${rl.used}/${rl.limit} (${rl.window_sec}s)${reserveNote} circuit=${cb} msgs=${a.stats.messages_count} (in=${a.stats.inbound_count}, out=${a.stats.outbound_count}, files=${a.stats.attachments_count})`,
   ];
   for (const p of a.peers) {
     lines.push(
@@ -229,6 +265,10 @@ async function cmdStatus(flags: ParsedArgs["flags"]): Promise<void> {
     }
     const s = res.data;
     console.log(`wxclaw daemon: ${s.state} (pid=${s.pid}, uptime=${s.uptime_sec}s, accounts=${s.accounts_count}, default=${s.default_account ?? "-"})`);
+    if (s.push_http) {
+      const epStr = s.push_http.enabled ? s.push_http.endpoints.join(", ") : "disabled";
+      console.log(`fast-push http: ${epStr} (active_tokens=${s.push_http.active_tokens_count})`);
+    }
     console.log(`total messages: ${s.stats.messages_count} (in=${s.stats.inbound_count}, out=${s.stats.outbound_count}), attachments=${s.stats.attachments_count}`);
     if (s.accounts.length === 0) {
       console.log("bound accounts: none (run 'wxclaw login --account main')");
@@ -630,6 +670,14 @@ async function cmdSend(flags: ParsedArgs["flags"]): Promise<void> {
   const agent = getStringFlag(flags, "agent") ?? process.env.WXCLAW_AGENT ?? "cli";
   const wait = getBoolFlag(flags, "wait");
   const noWait = getBoolFlag(flags, "no-wait");
+  const priorityRaw = getStringFlag(flags, "priority")?.trim().toLowerCase();
+  let priority: SendPriority | undefined;
+  if (priorityRaw !== undefined) {
+    if (priorityRaw !== "normal" && priorityRaw !== "urgent") {
+      throw new Error(`Invalid --priority '${priorityRaw}'. Use 'normal' or 'urgent'.`);
+    }
+    priority = priorityRaw;
+  }
 
   if (!text && files.length === 0) {
     throw new Error("Provide --text, --stdin, and/or --file <path>");
@@ -644,6 +692,7 @@ async function cmdSend(flags: ParsedArgs["flags"]): Promise<void> {
       ...(to ? { to } : {}),
       ...(text ? { text } : {}),
       ...(files.length > 0 ? { files } : {}),
+      ...(priority ? { priority } : {}),
       agent,
       wait,
       no_wait: noWait,
@@ -662,6 +711,184 @@ async function cmdSend(flags: ParsedArgs["flags"]): Promise<void> {
   }
 
   if (res.status >= 400 || !res.data.ok) process.exit(1);
+}
+
+async function cmdToken(positionals: string[], flags: ParsedArgs["flags"]): Promise<void> {
+  const sub = positionals[0];
+  const config = loadConfig();
+  const asJson = getBoolFlag(flags, "json");
+
+  if (sub === "create") {
+    const account = getStringFlag(flags, "account");
+    const to = getStringFlag(flags, "to");
+    const ttlRaw = getStringFlag(flags, "ttl");
+    const ttlMs = ttlRaw ? parseDurationMs(ttlRaw) : undefined;
+    const maxUsesRaw = getStringFlag(flags, "max-uses");
+    let maxUses: number | null | undefined;
+    if (maxUsesRaw !== undefined) {
+      const parsed = Number.parseInt(maxUsesRaw, 10);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        throw new Error(`Invalid --max-uses '${maxUsesRaw}'. Use a non-negative integer (0 = unlimited).`);
+      }
+      maxUses = parsed === 0 ? null : parsed;
+    }
+
+    const priorityRaw = getStringFlag(flags, "priority")?.trim().toLowerCase();
+    let priority: SendPriority | undefined;
+    if (priorityRaw !== undefined) {
+      if (priorityRaw !== "normal" && priorityRaw !== "urgent") {
+        throw new Error(`Invalid --priority '${priorityRaw}'. Use 'normal' or 'urgent'.`);
+      }
+      priority = priorityRaw;
+    }
+
+    const scopeRaw = getStringFlag(flags, "scope") ?? getStringFlag(flags, "scopes");
+    let scopes: PushTokenScope[] | undefined;
+    if (scopeRaw !== undefined) {
+      scopes = [];
+      for (const part of scopeRaw.split(",")) {
+        const s = part.trim();
+        if (!s) continue;
+        if (s !== "send_text" && s !== "send_file") {
+          throw new Error(`Invalid --scope value '${s}'. Allowed: send_text, send_file.`);
+        }
+        if (!scopes.includes(s)) scopes.push(s);
+      }
+      if (scopes.length === 0) {
+        throw new Error("Provide at least one valid scope (send_text, send_file).");
+      }
+    }
+
+    const label = getStringFlag(flags, "label");
+
+    const res = await ipcRequest<{
+      ok: boolean;
+      error?: string;
+      token_id?: string;
+      token?: string;
+      account?: string;
+      peer_id?: string;
+      scopes?: PushTokenScope[];
+      priority?: SendPriority;
+      max_uses?: number | null;
+      uses_remaining?: number | null;
+      expires_at?: string;
+      label?: string;
+      push_url?: string | null;
+      tailscale_push_url?: string | null;
+      push_urls?: string[];
+      curl_example?: string;
+    }>({
+      socketPath: config.socketPath,
+      method: "POST",
+      path: "/v1/tokens",
+      body: {
+        ...(account ? { account } : {}),
+        ...(to ? { to } : {}),
+        ...(ttlMs !== undefined ? { ttl_ms: ttlMs } : {}),
+        ...(maxUses !== undefined ? { max_uses: maxUses } : {}),
+        ...(priority ? { priority } : {}),
+        ...(scopes ? { scopes } : {}),
+        ...(label ? { label } : {}),
+      },
+      timeoutMs: 5_000,
+    });
+
+    if (asJson) {
+      printJson(res.data);
+    } else if (res.data.ok) {
+      console.log(`Created push token ${res.data.token_id} (shown ONCE — store or inject securely):`);
+      console.log(`  token:      ${res.data.token}`);
+      console.log(`  account:    ${res.data.account} -> peer=${res.data.peer_id}`);
+      console.log(
+        `  policy:     priority=${res.data.priority} scopes=${(res.data.scopes ?? []).join(",")} max_uses=${res.data.max_uses ?? "unlimited"} expires=${res.data.expires_at}`,
+      );
+      if (res.data.label) console.log(`  label:      ${res.data.label}`);
+      if (res.data.push_url) console.log(`  push_url:   ${res.data.push_url}`);
+      if (res.data.tailscale_push_url) console.log(`  tailscale:  ${res.data.tailscale_push_url}`);
+      if (res.data.curl_example) console.log(`  example:\n    ${res.data.curl_example}`);
+    } else {
+      console.error(res.data.error ?? "Failed to create token");
+    }
+    if (res.status >= 400 || !res.data.ok) process.exit(1);
+    return;
+  }
+
+  if (sub === "list" || sub === "ls") {
+    const account = getStringFlag(flags, "account");
+    const includeInactive = getBoolFlag(flags, "all");
+    let data: { ok: boolean; account?: string | null; tokens: PushTokenPublic[] };
+    try {
+      const qs = new URLSearchParams();
+      if (account) qs.set("account", account);
+      if (includeInactive) qs.set("all", "1");
+      const queryStr = qs.toString() ? `?${qs.toString()}` : "";
+      const res = await ipcRequest<typeof data>({
+        socketPath: config.socketPath,
+        method: "GET",
+        path: `/v1/tokens${queryStr}`,
+        timeoutMs: 5_000,
+      });
+      data = res.data;
+    } catch (err) {
+      if (err instanceof DaemonUnavailableError && fs.existsSync(config.dbPath)) {
+        const store = new WxclawStore(config.dbPath, { readonly: true });
+        try {
+          data = {
+            ok: true,
+            account: account ?? null,
+            tokens: store.listPushTokens({ account, includeInactive }),
+          };
+        } finally {
+          store.close();
+        }
+      } else {
+        throw err;
+      }
+    }
+
+    if (asJson) {
+      printJson(data);
+      return;
+    }
+    if (data.tokens.length === 0) {
+      console.log(includeInactive ? "(no push tokens)" : "(no active push tokens; pass --all to show expired/revoked)");
+      return;
+    }
+    for (const t of data.tokens) {
+      const usesStr = t.max_uses != null ? `${t.used_count}/${t.max_uses}` : `${t.used_count}/inf`;
+      const labelStr = t.label ? ` label=${t.label}` : "";
+      console.log(
+        `${t.token_id} [${t.status}] account=${t.account} peer=${t.peer_id} priority=${t.priority} scopes=${t.scopes.join(",")} uses=${usesStr} expires=${t.expires_at}${labelStr}`,
+      );
+    }
+    return;
+  }
+
+  if (sub === "revoke" || sub === "rm" || sub === "delete") {
+    const tokenId = positionals[1];
+    if (!tokenId) {
+      throw new Error("Usage: wxclaw token revoke <token_id> [--json]");
+    }
+    const res = await ipcRequest<{ ok: boolean; token?: PushTokenPublic; error?: string }>({
+      socketPath: config.socketPath,
+      method: "POST",
+      path: "/v1/tokens/revoke",
+      body: { token_id: tokenId },
+      timeoutMs: 5_000,
+    });
+    if (asJson) {
+      printJson(res.data);
+    } else if (res.data.ok && res.data.token) {
+      console.log(`Revoked push token ${res.data.token.token_id} (account=${res.data.token.account}).`);
+    } else {
+      console.error(res.data.error ?? "Failed to revoke token");
+    }
+    if (res.status >= 400 || !res.data.ok) process.exit(1);
+    return;
+  }
+
+  throw new Error("Usage: wxclaw token <create|list|revoke> [options]");
 }
 
 async function cmdCircuitReset(flags: ParsedArgs["flags"]): Promise<void> {
@@ -739,6 +966,9 @@ async function main(): Promise<void> {
       break;
     case "send":
       await cmdSend(parsed.flags);
+      break;
+    case "token":
+      await cmdToken(parsed.positionals, parsed.flags);
       break;
     case "circuit-reset":
       await cmdCircuitReset(parsed.flags);

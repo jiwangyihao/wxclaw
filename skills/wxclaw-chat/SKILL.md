@@ -90,13 +90,60 @@ When `wxclaw_watch.py` exits with `WXCLAW_INBOUND_READY`:
 
 ### Stage 3: Milestone Updates & Rate-Limit Etiquette
 
-WeChat ClawBot enforces a strict **`5 items / 300s` (5 minutes)** sliding window per account (plus a `2s` minimum send interval):
+WeChat ClawBot enforces a strict **`5 items / 300s` (5 minutes)** sliding window per account (plus a `2s` minimum send interval), with **1 slot reserved for `urgent` priority** (`normal` sends use up to `4/5`, keeping the 5th slot instantly available for urgent pushes):
 
 - **ALWAYS pass `--wait`** to `wxclaw send` so the daemon queues cleanly instead of failing with `429 rate_limited`.
+- **Use `--priority urgent`** ONLY for truly time-sensitive pushes (e.g., login QR codes, critical alerts) so they jump ahead of queued normal messages and can use the reserved 5th slot.
 - **Batch related updates** into one concise message instead of sending many short fragments. For multi-minute tasks, keep it to: instant ack → optional 1 mid-task progress note → final result.
 - **Send images, PDFs, or any file with `--file /abs/path`** (repeatable: `--file a.png --file b.pdf`).
   - **NEVER pass `--image`** (that flag does not exist). `wxclaw send --file` auto-detects image/video/file MIME types and runs the official 4-step AES-128-ECB CDN upload automatically.
 - **Item budgeting**: `--text "..." --file a.png` counts as **2 items** (`text` + `file`). Text longer than 1,800 characters is auto-chunked into multiple items.
+
+---
+
+## Fast-Push Token Pattern (Time-Sensitive QR Codes & Remote Scripts)
+
+For ultra-time-sensitive items like **login QR codes (which expire in 30–60s)**, browser-automation screenshots, or remote scripts running on other machines (e.g., over Tailscale), **DO NOT relay images back through multi-hop LLM agents**! Instead, have the controlling agent mint a **scoped, short-lived Push Capability Token** and let the script push directly to `wxclaw`'s local/Tailscale HTTP gateway (`POST /v1/push`) the instant the QR is captured:
+
+1. **Mint a short-lived urgent token** (defaults `--to` to the account's `owner_user_id`; raw token is shown **once** and only its SHA-256 hash is stored in SQLite):
+   ```bash
+   wxclaw token create \
+     --account main \
+     --ttl 10m \
+     --max-uses 3 \
+     --priority urgent \
+     --scope send_text,send_file \
+     --label login-qr \
+     --json
+   ```
+   The JSON output returns `token_id`, `token`, `push_url` (`http://127.0.0.1:18791/v1/push`), `tailscale_push_url` (if bound on Tailscale), and a ready-to-use `curl_example`.
+
+2. **Push directly from the capture script** (bypassing all LLM hops, with a fast local non-blank check first):
+   ```bash
+   # Pass token via env var (never echo to logs or WeChat!)
+   # Quick local non-empty check before pushing:
+   test -s /tmp/qr.png && curl -fsS -X POST \
+     -H "Authorization: Bearer $WXCLAW_PUSH_TOKEN" \
+     -F "file=@/tmp/qr.png" \
+     -F "text=请30秒内扫码登录" \
+     "$WXCLAW_PUSH_URL"
+   ```
+   For text-only alerts from any script or language:
+   ```bash
+   curl -fsS -X POST \
+     -H "Authorization: Bearer $WXCLAW_PUSH_TOKEN" \
+     -H "Content-Type: application/json" \
+     -d '{"text":"训练完成，AUC=0.942"}' \
+     "$WXCLAW_PUSH_URL"
+   ```
+
+3. **Manage or revoke tokens anytime**:
+   ```bash
+   wxclaw token list [--account main] [--all] [--json]
+   wxclaw token revoke <token_id> [--json]
+   ```
+
+> **Security**: The HTTP push gateway (`GET /v1/health`, `POST /v1/push`) binds **only** to loopback/private/Tailscale interfaces (refuses `0.0.0.0` or public IPs by default), locks each token to a single `(account, peer_id)`, enforces scopes (`send_text`, `send_file`), TTL, `max_uses`, and circuit-breaker checks, and deletes uploaded temp files immediately after CDN transfer.
 
 ### Stage 4: Origin-Channel Delivery
 
@@ -159,5 +206,8 @@ wxclaw login [--account <alias>] [--default] [--timeout 180] [--json]
 wxclaw inbox [--account <alias>] [--cursor <agent>] [--unread] [--limit N] [--peer <id>] [--since 1h] [--json]
 wxclaw files [--account <alias>] [--limit N] [--since 24h] [--json]
 wxclaw ack [--account <alias>] --cursor <agent> --up-to <seq> [--json]
-wxclaw send [--account <alias>] [--to <peer_id>] [--text "..."] [--stdin] [--file /abs/path]... [--agent <name>] [--wait] [--json]
+wxclaw send [--account <alias>] [--to <peer_id>] [--text "..."] [--stdin] [--file /abs/path]... [--agent <name>] [--priority normal|urgent] [--wait] [--json]
+wxclaw token create [--account <alias>] [--to <peer_id>] [--ttl 10m] [--max-uses 3] [--priority urgent|normal] [--scope send_text,send_file] [--label <name>] [--json]
+wxclaw token list [--account <alias>] [--all] [--json]
+wxclaw token revoke <token_id> [--json]
 ```

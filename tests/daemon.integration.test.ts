@@ -41,7 +41,15 @@ interface MockContext {
 
 const activeContexts: MockContext[] = [];
 
-async function createMockEnv(opts?: { rateLimitMax?: number; windowMs?: number }): Promise<MockContext> {
+async function createMockEnv(opts?: {
+  rateLimitMax?: number;
+  rateLimitUrgentReserve?: number;
+  windowMs?: number;
+  pushHttpEnable?: boolean;
+  pushHttpHosts?: string[];
+  pushHttpPort?: number;
+  pushHttpAllowPublicBind?: boolean;
+}): Promise<MockContext> {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxclaw-e2e-"));
   const receivedSendCalls: MockContext["receivedSendCalls"] = [];
   const uploadedBlobs: MockContext["uploadedBlobs"] = new Map();
@@ -200,9 +208,16 @@ async function createMockEnv(opts?: { rateLimitMax?: number; windowMs?: number }
     apiBaseUrl: baseUrl,
     cdnBaseUrl,
     rateLimitMax: opts?.rateLimitMax ?? 5,
+    ...(opts?.rateLimitUrgentReserve !== undefined
+      ? { rateLimitUrgentReserve: opts.rateLimitUrgentReserve }
+      : {}),
     rateLimitWindowMs: opts?.windowMs ?? 300_000,
     minSendIntervalMs: 0,
     pollTimeoutMs: 2_000,
+    pushHttpEnable: opts?.pushHttpEnable ?? true,
+    pushHttpHosts: opts?.pushHttpHosts ?? ["127.0.0.1"],
+    pushHttpPort: opts?.pushHttpPort ?? 0,
+    pushHttpAllowPublicBind: opts?.pushHttpAllowPublicBind ?? false,
   });
 
   const daemon = new WxclawDaemon(config, { log: () => {} });

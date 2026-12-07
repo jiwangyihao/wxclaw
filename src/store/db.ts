@@ -1,6 +1,65 @@
 import { Database } from "bun:sqlite";
+import crypto from "node:crypto";
 import path from "node:path";
 import { ensureStateDirSync } from "./credentials.ts";
+
+export type SendPriority = "normal" | "urgent";
+export type PushTokenScope = "send_text" | "send_file";
+
+export interface PushTokenPublic {
+  token_id: string;
+  account: string;
+  peer_id: string;
+  scopes: PushTokenScope[];
+  priority: SendPriority;
+  max_uses: number | null;
+  used_count: number;
+  uses_remaining: number | null;
+  expires_at_ms: number;
+  expires_at: string;
+  revoked_at_ms: number | null;
+  label: string;
+  created_at_ms: number;
+  last_used_at_ms: number | null;
+  active: boolean;
+  status: "active" | "expired" | "revoked" | "exhausted";
+}
+
+export interface CreatePushTokenInput {
+  account_alias: string;
+  peer_id: string;
+  scopes?: PushTokenScope[];
+  priority?: SendPriority;
+  max_uses?: number | null;
+  ttl_ms: number;
+  label?: string;
+  nowMs?: number;
+}
+
+export interface CreatedPushTokenResult {
+  token: string;
+  record: PushTokenPublic;
+}
+
+export type PushTokenAuthResult =
+  | { ok: true; record: PushTokenPublic }
+  | { ok: false; code: "invalid_token" | "token_revoked" | "token_expired" | "token_exhausted"; error: string };
+
+interface PushTokenRow {
+  token_id: string;
+  token_hash: string;
+  account_alias: string;
+  peer_id: string;
+  scopes: string;
+  priority: string;
+  max_uses: number | null;
+  used_count: number;
+  expires_at_ms: number;
+  revoked_at_ms: number | null;
+  label: string;
+  created_at_ms: number;
+  last_used_at_ms: number | null;
+}
 
 export interface PeerRecord {
   account_alias: string;
@@ -105,7 +164,18 @@ interface MessageRow {
   created_at_ms: number;
 }
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
+
+export function hashPushToken(rawToken: string): string {
+  return crypto.createHash("sha256").update(rawToken, "utf8").digest("hex");
+}
+
+function timingSafeHexEqual(aHex: string, bHex: string): boolean {
+  const aBuf = Buffer.from(aHex, "hex");
+  const bBuf = Buffer.from(bHex, "hex");
+  if (aBuf.length !== bBuf.length || aBuf.length === 0) return false;
+  return crypto.timingSafeEqual(aBuf, bBuf);
+}
 
 export class WxclawStore {
   readonly db: Database;
@@ -142,7 +212,12 @@ export class WxclawStore {
   private migrate(): void {
     const uv = this.db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? 0;
 
-    if (uv >= SCHEMA_VERSION && this.hasTable("messages") && this.hasColumn("messages", "account_alias")) {
+    if (
+      uv >= SCHEMA_VERSION &&
+      this.hasTable("messages") &&
+      this.hasColumn("messages", "account_alias") &&
+      this.hasTable("push_tokens")
+    ) {
       return;
     }
 
@@ -151,11 +226,35 @@ export class WxclawStore {
 
     if (isLegacyV1) {
       this.migrateFromV1();
-      return;
+    } else if (!this.hasTable("messages")) {
+      this.createV2Schema();
     }
 
-    this.createV2Schema();
+    this.createPushTokensSchema();
     this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+  }
+
+  private createPushTokensSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS push_tokens (
+        token_id TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        account_alias TEXT NOT NULL,
+        peer_id TEXT NOT NULL,
+        scopes TEXT NOT NULL,
+        priority TEXT NOT NULL DEFAULT 'normal',
+        max_uses INTEGER,
+        used_count INTEGER NOT NULL DEFAULT 0,
+        expires_at_ms INTEGER NOT NULL,
+        revoked_at_ms INTEGER,
+        label TEXT NOT NULL DEFAULT '',
+        created_at_ms INTEGER NOT NULL,
+        last_used_at_ms INTEGER
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_push_tokens_account ON push_tokens(account_alias, created_at_ms);
+      CREATE INDEX IF NOT EXISTS idx_push_tokens_expires ON push_tokens(expires_at_ms);
+    `);
   }
 
   private createV2Schema(): void {
@@ -867,5 +966,238 @@ export class WxclawStore {
       outbound_count: outbound,
       attachments_count: attachments,
     };
+  }
+
+  // ---- Scoped Short-Lived Push Capability Tokens ----
+
+  private hydratePushToken(row: PushTokenRow, nowMs = Date.now()): PushTokenPublic {
+    let parsedScopes: PushTokenScope[] = [];
+    try {
+      const arr = JSON.parse(row.scopes) as unknown;
+      if (Array.isArray(arr)) {
+        parsedScopes = arr.filter(
+          (s): s is PushTokenScope => s === "send_text" || s === "send_file",
+        );
+      }
+    } catch {
+      parsedScopes = [];
+    }
+
+    const maxUses = row.max_uses != null && row.max_uses > 0 ? row.max_uses : null;
+    const usesRemaining = maxUses != null ? Math.max(0, maxUses - row.used_count) : null;
+    const priority: SendPriority = row.priority === "urgent" ? "urgent" : "normal";
+
+    let status: PushTokenPublic["status"] = "active";
+    if (row.revoked_at_ms != null) {
+      status = "revoked";
+    } else if (nowMs >= row.expires_at_ms) {
+      status = "expired";
+    } else if (maxUses != null && row.used_count >= maxUses) {
+      status = "exhausted";
+    }
+
+    return {
+      token_id: row.token_id,
+      account: row.account_alias,
+      peer_id: row.peer_id,
+      scopes: parsedScopes,
+      priority,
+      max_uses: maxUses,
+      used_count: row.used_count,
+      uses_remaining: usesRemaining,
+      expires_at_ms: row.expires_at_ms,
+      expires_at: new Date(row.expires_at_ms).toISOString(),
+      revoked_at_ms: row.revoked_at_ms,
+      label: row.label,
+      created_at_ms: row.created_at_ms,
+      last_used_at_ms: row.last_used_at_ms,
+      active: status === "active",
+      status,
+    };
+  }
+
+  createPushToken(input: CreatePushTokenInput): CreatedPushTokenResult {
+    const nowMs = input.nowMs ?? Date.now();
+    const ttlMs = Math.floor(input.ttl_ms);
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+      throw new Error("Token TTL must be a positive duration.");
+    }
+    const scopes: PushTokenScope[] =
+      input.scopes && input.scopes.length > 0
+        ? [...new Set(input.scopes)]
+        : ["send_text", "send_file"];
+    if (scopes.length === 0) {
+      throw new Error("At least one valid scope (send_text, send_file) is required.");
+    }
+    const priority: SendPriority = input.priority === "urgent" ? "urgent" : "normal";
+    const maxUses =
+      input.max_uses === undefined
+        ? 5
+        : input.max_uses === null || input.max_uses <= 0
+          ? null
+          : Math.floor(input.max_uses);
+    const label = (input.label ?? "").trim().slice(0, 128);
+
+    const tokenId = `ptk_${crypto.randomBytes(4).toString("hex")}`;
+    const rawToken = `wxp_${crypto.randomBytes(32).toString("base64url")}`;
+    const tokenHash = hashPushToken(rawToken);
+    const expiresAtMs = nowMs + ttlMs;
+
+    this.db
+      .query(
+        `INSERT INTO push_tokens (
+           token_id, token_hash, account_alias, peer_id, scopes, priority,
+           max_uses, used_count, expires_at_ms, revoked_at_ms, label, created_at_ms, last_used_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, NULL)`,
+      )
+      .run(
+        tokenId,
+        tokenHash,
+        input.account_alias,
+        input.peer_id,
+        JSON.stringify(scopes),
+        priority,
+        maxUses,
+        expiresAtMs,
+        label,
+        nowMs,
+      );
+
+    const record = this.getPushTokenById(tokenId, nowMs)!;
+    return { token: rawToken, record };
+  }
+
+  getPushTokenById(tokenId: string, nowMs = Date.now()): PushTokenPublic | null {
+    const row = this.db
+      .query<PushTokenRow, [string]>(
+        `SELECT token_id, token_hash, account_alias, peer_id, scopes, priority,
+                max_uses, used_count, expires_at_ms, revoked_at_ms, label, created_at_ms, last_used_at_ms
+         FROM push_tokens WHERE token_id = ?`,
+      )
+      .get(tokenId.trim());
+    return row ? this.hydratePushToken(row, nowMs) : null;
+  }
+
+  authenticatePushToken(rawToken: string, nowMs = Date.now()): PushTokenAuthResult {
+    const trimmed = rawToken.trim();
+    if (!trimmed) {
+      return { ok: false, code: "invalid_token", error: "Missing bearer token." };
+    }
+    const candidateHash = hashPushToken(trimmed);
+    const row = this.db
+      .query<PushTokenRow, [string]>(
+        `SELECT token_id, token_hash, account_alias, peer_id, scopes, priority,
+                max_uses, used_count, expires_at_ms, revoked_at_ms, label, created_at_ms, last_used_at_ms
+         FROM push_tokens WHERE token_hash = ?`,
+      )
+      .get(candidateHash);
+
+    // Perform constant-time digest comparison even on miss as defense in depth
+    const dummyHash = "0".repeat(64);
+    const hashMatches = row ? timingSafeHexEqual(row.token_hash, candidateHash) : timingSafeHexEqual(dummyHash, candidateHash) && false;
+
+    if (!row || !hashMatches) {
+      return { ok: false, code: "invalid_token", error: "Invalid push token." };
+    }
+
+    const hydrated = this.hydratePushToken(row, nowMs);
+    if (hydrated.status === "revoked") {
+      return { ok: false, code: "token_revoked", error: `Push token '${hydrated.token_id}' has been revoked.` };
+    }
+    if (hydrated.status === "expired") {
+      return { ok: false, code: "token_expired", error: `Push token '${hydrated.token_id}' has expired.` };
+    }
+    if (hydrated.status === "exhausted") {
+      return {
+        ok: false,
+        code: "token_exhausted",
+        error: `Push token '${hydrated.token_id}' has reached its maximum uses (${hydrated.max_uses}).`,
+      };
+    }
+
+    return { ok: true, record: hydrated };
+  }
+
+  /**
+   * Atomically reserve/increment `used_count` for an active push token.
+   * Prevents concurrent requests from exceeding `max_uses`.
+   */
+  claimPushTokenUse(tokenId: string, nowMs = Date.now()): PushTokenPublic | null {
+    const res = this.db
+      .query(
+        `UPDATE push_tokens
+         SET used_count = used_count + 1,
+             last_used_at_ms = ?
+         WHERE token_id = ?
+           AND revoked_at_ms IS NULL
+           AND expires_at_ms > ?
+           AND (max_uses IS NULL OR max_uses <= 0 OR used_count < max_uses)`,
+      )
+      .run(nowMs, tokenId, nowMs);
+
+    if (res.changes === 0) {
+      return null;
+    }
+    return this.getPushTokenById(tokenId, nowMs);
+  }
+
+  /** Refund a previously claimed use slot if delivery failed before sending any item. */
+  refundPushTokenUse(tokenId: string): void {
+    this.db
+      .query(
+        `UPDATE push_tokens
+         SET used_count = MAX(0, used_count - 1)
+         WHERE token_id = ?`,
+      )
+      .run(tokenId);
+  }
+
+  listPushTokens(opts?: { account?: string; includeInactive?: boolean; nowMs?: number }): PushTokenPublic[] {
+    const nowMs = opts?.nowMs ?? Date.now();
+    const account = opts?.account?.trim();
+    const rows = account
+      ? this.db
+          .query<PushTokenRow, [string]>(
+            `SELECT token_id, token_hash, account_alias, peer_id, scopes, priority,
+                    max_uses, used_count, expires_at_ms, revoked_at_ms, label, created_at_ms, last_used_at_ms
+             FROM push_tokens WHERE account_alias = ? ORDER BY created_at_ms DESC`,
+          )
+          .all(account)
+      : this.db
+          .query<PushTokenRow, []>(
+            `SELECT token_id, token_hash, account_alias, peer_id, scopes, priority,
+                    max_uses, used_count, expires_at_ms, revoked_at_ms, label, created_at_ms, last_used_at_ms
+             FROM push_tokens ORDER BY created_at_ms DESC`,
+          )
+          .all();
+
+    const mapped = rows.map((r) => this.hydratePushToken(r, nowMs));
+    return opts?.includeInactive ? mapped : mapped.filter((t) => t.active);
+  }
+
+  countActivePushTokens(nowMs = Date.now()): number {
+    const row = this.db
+      .query<{ c: number }, [number]>(
+        `SELECT COUNT(*) AS c FROM push_tokens
+         WHERE revoked_at_ms IS NULL
+           AND expires_at_ms > ?
+           AND (max_uses IS NULL OR max_uses <= 0 OR used_count < max_uses)`,
+      )
+      .get(nowMs);
+    return row?.c ?? 0;
+  }
+
+  revokePushToken(tokenId: string, nowMs = Date.now()): PushTokenPublic | null {
+    const trimmed = tokenId.trim();
+    if (!trimmed) return null;
+    const res = this.db
+      .query(
+        `UPDATE push_tokens
+         SET revoked_at_ms = COALESCE(revoked_at_ms, ?)
+         WHERE token_id = ?`,
+      )
+      .run(nowMs, trimmed);
+    if (res.changes === 0) return null;
+    return this.getPushTokenById(trimmed, nowMs);
   }
 }

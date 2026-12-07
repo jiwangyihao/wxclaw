@@ -19,6 +19,9 @@ Type=simple
 User=YOUR_USER
 WorkingDirectory=/path/to/wxclaw
 Environment=WXCLAW_STATE_DIR=%h/.local/state/wxclaw
+# Fast-Push HTTP gateway (defaults to 127.0.0.1:18791; set to "auto" or comma-separated private/Tailscale IPs to allow remote Tailscale push)
+Environment=WXCLAW_PUSH_HTTP_HOST=127.0.0.1
+Environment=WXCLAW_PUSH_HTTP_PORT=18791
 Environment=PATH=%h/.bun/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=%h/.bun/bin/bun run /path/to/wxclaw/src/cli/index.ts daemon
 Restart=on-failure

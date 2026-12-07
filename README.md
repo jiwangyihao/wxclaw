@@ -25,7 +25,8 @@
 - **单一守护进程，多账号并发**：单进程内为每个绑定的 ClawBot 启动独立 `AccountWorker` 并发长轮询，新增/重登/移除账号均热更新，不中断其他健康账号。
 - **每 Agent 独立未读游标**：用 `--cursor <agent>` 维护各自已读位置，支持跨账号统一收件箱，也支持 `--account <alias>` 分账号独立消费。
 - **开箱即用的双向文件传输**：入站图片/文件/视频/语音自动下载解密落盘；出站 `--file` 自动识别类型并完成官方 4 步加密上传，支持任意格式文件。
-- **集中限流与静默风控熔断**：按账号严格 FIFO 串行发送、默认 `5 条 / 5 分钟` 滑动窗口 + `2 秒` 最小间隔、24 小时 `context_token` 窗口预检；检测到静默丢包立即单账号熔断且 **零自动重试**。
+- **集中限流、紧急预留槽与静默风控熔断**：按账号严格串行发送、默认 `5 条 / 5 分钟` 滑动窗口（预留 `1` 个 `urgent` 紧急槽位，普通消息上限 `4/5`，登录二维码等紧急消息可插队直发）+ `2 秒` 最小间隔、24 小时 `context_token` 窗口预检；检测到静默丢包立即单账号熔断且 **零自动重试**。
+- **Fast-Push 能力令牌网关（v0.3.0）**：内置仅绑定私网/回环/Tailscale 的 HTTP 推送接口（`POST /v1/push`）与短生命周期能力令牌（SHA-256 哈希落盘、锁定单账号单联系人、支持 `TTL` / `max_uses` / `scope` / `urgent` 优先级与即时吊销），任意远端脚本或子 Agent 捕获二维码后可一行 `curl -F file=@qr.png` 秒级直发微信，无需经 LLM 层层中转。
 
 ---
 
@@ -186,13 +187,48 @@ wxclaw send \
   [--stdin] \
   [--file /abs/path]... \
   [--agent <name>] \
+  [--priority normal|urgent] \
   [--wait|--no-wait] \
   [--json]
 ```
 
 - **智能多账号路由**：省略 `--account` 时，若仅绑定一个账号则直接使用；多账号模式下若指定 `--to <peer_id>`，会自动定位唯一拥有该联系人有效 `context_token` 的账号（若多个账号均活跃则优先默认账号，存在歧义时明确返回 `ambiguous_account` 错误，绝不发错账号）。
 - **单消息单 Item 自动拆分**：同时传入 `--text` 和多个 `--file`（可重复指定 `--file a.pdf --file b.png`），或超长文本（默认超过 1800 字符按段落/空格切分），守护进程会自动拆分为多条合规的 `sendmessage` 依次发出。
+- **优先级队列与紧急预留槽**：总窗口严格保持 `5 条 / 300s`，默认预留 `1` 个 `urgent` 槽位（`normal` 可用 `4/5`，`urgent` 可用 `5/5` 且在队列中插队优先发送，不会被正在 `--wait` 等待窗口的普通消息阻塞）。
 - **自动排队等待（`--wait`）**：触发滑动窗口限流时默认立即返回 `429 rate_limited` 及 `retry_after_sec`；加上 `--wait` 则自动在队列中等待下一个可用窗口后继续发送。
+
+### Fast-Push 能力令牌与编程直发网关（v0.3.0）
+
+针对**登录二维码（30~60 秒过期）**、远端主机脚本（如经由 Tailscale 的其他机器）、CI 告警等极高时效性场景，主控 Agent 可快速签发短生命周期、最小权限的 Push Token，并安全分发给任意脚本直接 `POST /v1/push` 推送文本或图片/文件，彻底消除多级 Agent 转发延迟：
+
+| 命令 | 说明 |
+| --- | --- |
+| `wxclaw token create [--account <alias>] [--to <peer_id>] [--ttl 10m] [--max-uses 3] [--priority urgent\|normal] [--scope send_text,send_file] [--label <name>] [--json]` | 签发能力令牌（省略 `--to` 默认锁定为该账号 `owner_user_id`）。明文 `wxp_...` 仅在创建时返回一次，SQLite 中**仅存 SHA-256 哈希**。 |
+| `wxclaw token list [--account <alias>] [--all] [--json]` | 查看令牌元数据（永远不返回明文与哈希）；默认仅显示活跃令牌，加 `--all` 显示已过期/用尽/吊销令牌。 |
+| `wxclaw token revoke <token_id> [--json]` | 立即吊销指定令牌。 |
+
+**直接推送示例（远端/本地脚本一行直发，绕过 LLM 中转）：**
+
+```bash
+# 1) 主控 Agent 创建 10 分钟有效、最多 3 次、urgent 优先级的二维码直发令牌
+wxclaw token create --account main --ttl 10m --max-uses 3 --priority urgent --label login-qr --json
+
+# 2) 脚本捕获二维码后立即直发微信（multipart/form-data 支持图片/文件 + 可选文字）
+curl -fsS -X POST \
+  -H "Authorization: Bearer $WXCLAW_PUSH_TOKEN" \
+  -F "file=@/tmp/login-qr.png" \
+  -F "text=请30秒内扫码登录" \
+  "http://127.0.0.1:18791/v1/push"
+
+# 3) 或发送纯 JSON 文本通知
+curl -fsS -X POST \
+  -H "Authorization: Bearer $WXCLAW_PUSH_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"text":"部署完成 ✅"}' \
+  "http://127.0.0.1:18791/v1/push"
+```
+
+> **安全边界**：HTTP 网关默认仅监听 `127.0.0.1:18791`（可通过 `WXCLAW_PUSH_HTTP_HOST=127.0.0.1,100.x.y.z` 同时监听 Tailscale 私网地址），**默认拒绝绑定 `0.0.0.0` 或任何公网 IP**；`GET /v1/health` 仅返回 `{"ok":true,"version":"0.3.0"}` 不泄露任何账号/联系人信息；上传的临时文件存入 `stateDir/tmp-push/`（`0600`）并在上传 CDN 后立即在 `finally` 中清除。
 
 ---
 
@@ -313,8 +349,15 @@ done
 | `WXCLAW_STATE_DIR` | `~/.local/state/wxclaw` | 状态目录（存放 `accounts.json`、`wxclaw.sqlite`、`daemon.sock`、`inbox/`） |
 | `WXCLAW_AGENT` | `cli` | 未显式传 `--agent` 时的默认发送方标识 |
 | `WXCLAW_RATE_LIMIT_MAX` | `5` | 单账号滑动窗口最大出站消息数 |
+| `WXCLAW_RATE_LIMIT_URGENT_RESERVE` | `1` | 滑动窗口中为 `urgent` 优先级保留的槽位数（需 `< WXCLAW_RATE_LIMIT_MAX`） |
 | `WXCLAW_RATE_LIMIT_WINDOW_MS` | `300000` (5m) | 滑动限流时间窗口（毫秒） |
 | `WXCLAW_MIN_SEND_INTERVAL_MS` | `2000` (2s) | 单账号连续发送最小间隔（毫秒） |
+| `WXCLAW_PUSH_HTTP_ENABLE` | `true` | 是否启用 Fast-Push HTTP 推送网关 |
+| `WXCLAW_PUSH_HTTP_HOST` | `127.0.0.1` | Fast-Push 绑定地址列表（逗号分隔私网/回环/Tailscale IP，或 `auto` 自动探测本机 Tailscale IP；拒绝 `0.0.0.0` 和公网 IP） |
+| `WXCLAW_PUSH_HTTP_PORT` | `18791` | Fast-Push HTTP 监听端口 |
+| `WXCLAW_PUSH_HTTP_ALLOW_PUBLIC_BIND` | `false` | 是否允许绑定非私网地址（安全护栏，强烈不建议开启） |
+| `WXCLAW_PUSH_TOKEN_DEFAULT_TTL_MS` | `600000` (10m) | 签发 Push Token 未指定 `--ttl` 时的默认有效期（毫秒） |
+| `WXCLAW_PUSH_TOKEN_MAX_TTL_MS` | `86400000` (24h) | 签发 Push Token 允许的最大有效期（毫秒） |
 | `WXCLAW_MAX_TEXT_CHUNK_CHARS` | `1800` | 单条文本最大字符数，超出自动分段发送 |
 | `WXCLAW_WINDOW_MS` | `86400000` (24h) | `context_token` 活跃回复窗口时长（毫秒） |
 | `WXCLAW_INBOUND_MAX_BYTES` | `104857600` (100MB) | 入站单个附件下载体积上限 |

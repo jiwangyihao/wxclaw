@@ -79,13 +79,14 @@ export function parseWeixinApiJson<T>(rawText: string): T {
 }
 
 const SECRET_FIELD_RE =
-  /("(?:bot_token|context_token|aes_key|aeskey|local_token_list|encrypt_query_param|upload_param|thumb_upload_param|Authorization)"\s*:\s*)(?:"[^"]*"|\[[^\]]*\])/gi;
+  /("(?:bot_token|context_token|token|token_hash|aes_key|aeskey|local_token_list|encrypt_query_param|upload_param|thumb_upload_param|Authorization)"\s*:\s*)(?:"[^"]*"|\[[^\]]*\])/gi;
 
 /** Redact sensitive token/key fields from diagnostic strings before logging. */
 export function redactSecrets(text: string): string {
   return text
     .replace(SECRET_FIELD_RE, '$1"[REDACTED]"')
-    .replace(/(Bearer\s+)[^\s"',}]+/gi, "$1[REDACTED]");
+    .replace(/(Bearer\s+)[^\s"',}]+/gi, "$1[REDACTED]")
+    .replace(/\bwxp_[A-Za-z0-9_-]{16,}\b/g, "wxp_[REDACTED]");
 }
 
 /** Redact sensitive query params from URLs before logging. */
