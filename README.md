@@ -196,6 +196,46 @@ wxclaw send \
 
 ---
 
+## Agent Skill（一键接入任意 AI Agent） / Agent Skill (One-Step Setup)
+
+仓库内置通用 Agent Skill [`skills/wxclaw-chat`](./skills/wxclaw-chat/SKILL.md)（含零依赖反应式监听脚本 [`scripts/wxclaw_watch.py`](./skills/wxclaw-chat/scripts/wxclaw_watch.py)），可让 **Antigravity、Claude Code、Codex、OMP、Cursor** 等任意支持 `SKILL.md` 的 AI 编程助手在几秒内接入微信，建立「微信发指令 → 即时确认 → 后台执行与附件读取 → 阶段汇报与文件交付」的零轮询开销双向对话循环。
+
+### 安装 Skill（按你的 Agent 选择一行即可）
+
+将 `skills/wxclaw-chat` 软链接（推荐，随 `git pull` 自动更新）或复制到对应 Agent 的全局 Skill 目录：
+
+```bash
+# 假设本仓库位于 ~/dev/projects/wxclaw（请按实际路径替换）
+WXCLAW_SKILL="$PWD/skills/wxclaw-chat"
+
+# Antigravity (AGY)
+mkdir -p ~/.gemini/config/skills && ln -sfn "$WXCLAW_SKILL" ~/.gemini/config/skills/wxclaw-chat
+
+# Claude Code
+mkdir -p ~/.claude/skills && ln -sfn "$WXCLAW_SKILL" ~/.claude/skills/wxclaw-chat
+
+# Codex
+mkdir -p ~/.codex/skills && ln -sfn "$WXCLAW_SKILL" ~/.codex/skills/wxclaw-chat
+
+# OMP
+mkdir -p ~/.omp/agent/skills && ln -sfn "$WXCLAW_SKILL" ~/.omp/agent/skills/wxclaw-chat
+
+# 通用 Agent Skills 标准目录（Cursor / OpenCode / 多工具共享）
+mkdir -p ~/.agents/skills && ln -sfn "$WXCLAW_SKILL" ~/.agents/skills/wxclaw-chat
+```
+
+### 使用方式
+
+1. 确保 `wxclaw daemon` 已运行且至少绑定了一个微信账号（`wxclaw status`）。
+2. 在任意新开的 Agent 对话中直接说一句：
+   - *“用 `wxclaw-chat` skill 接入微信，cursor 用 `claude-dev`，开始听我微信指令”*
+   - 或直接触发 `/wxclaw-chat`
+3. Agent 会自动启动后台 `wxclaw_watch.py --account main --cursor <agent-id> --from-now --print-ack-cmd` 进入反应式待机；你在微信发消息/图片/PDF 时，Agent 会瞬间唤醒、先 `ack` 再秒回“收到”，完成后直接把结果与文件发回原微信会话。
+
+> **多 Agent 并发提示**：每个 Agent 使用各自的 `--cursor <agent-id>`（互不冲突），并默认仅响应绑定机主账号（`owner-only`）的入站消息，防止陌生消息误触发。
+
+---
+
 ## 多 Agent 集成示例 / Multi-Agent Recipes
 
 ### 1. Claude Code / Codex / Antigravity 轮询收件箱并回复
