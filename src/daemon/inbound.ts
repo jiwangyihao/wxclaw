@@ -3,11 +3,11 @@ import path from "node:path";
 import type { WxclawConfig } from "../config.ts";
 import { downloadAndDecryptMedia, sniffExtensionAndMime } from "../protocol/cdn.ts";
 import { sha256Hex } from "../protocol/crypto.ts";
+import { resolveQuoteFromItems } from "../protocol/quote.ts";
 import {
   MessageItemType,
   MessageType,
   type MessageItem,
-  type RefMessage,
   type WeixinMessage,
 } from "../protocol/types.ts";
 import type { MessageRecord, WxclawStore } from "../store/db.ts";
@@ -55,46 +55,6 @@ export function sanitizeRawMessage(msg: WeixinMessage): string {
     }
   }
   return JSON.stringify(clone);
-}
-
-function resolveQuote(
-  accountAlias: string,
-  ref: RefMessage | undefined,
-  store: WxclawStore,
-): { quoteMsgId: string | null; quoteText: string | null } {
-  if (!ref) return { quoteMsgId: null, quoteText: null };
-
-  const quoteMsgId = ref.svr_id ? String(ref.svr_id) : null;
-  const parts: string[] = [];
-
-  if (ref.title?.trim()) {
-    parts.push(ref.title.trim());
-  }
-
-  const refItem = ref.message_item;
-  if (refItem) {
-    if (refItem.type === MessageItemType.TEXT && refItem.text_item?.text) {
-      parts.push(refItem.text_item.text);
-    } else if (refItem.type === MessageItemType.VOICE && refItem.voice_item?.text) {
-      parts.push(refItem.voice_item.text);
-    } else if (refItem.type === MessageItemType.FILE && refItem.file_item?.file_name) {
-      parts.push(`[file: ${refItem.file_item.file_name}]`);
-    } else if (refItem.type === MessageItemType.IMAGE) {
-      parts.push("[image]");
-    } else if (refItem.type === MessageItemType.VIDEO) {
-      parts.push("[video]");
-    }
-  }
-
-  if (parts.length === 0 && quoteMsgId) {
-    const resolved = store.getMessageTextByServerId(accountAlias, quoteMsgId);
-    if (resolved) parts.push(resolved);
-  }
-
-  return {
-    quoteMsgId,
-    quoteText: parts.length > 0 ? parts.join(" — ") : null,
-  };
 }
 
 function classifyMsgType(items: MessageItem[]): string {
@@ -167,15 +127,11 @@ export async function processInboundMessage(params: {
 
   const items = Array.isArray(msg.item_list) ? msg.item_list : [];
   const textParts: string[] = [];
-  let quoteMsgId: string | null = null;
-  let quoteText: string | null = null;
+  const { quoteMsgId, quoteText } = resolveQuoteFromItems(items, (serverMsgId) =>
+    store.getMessageTextByServerId(accountAlias, serverMsgId, ilinkBotId, peerId),
+  );
 
   for (const item of items) {
-    if (item.ref_msg && !quoteMsgId && !quoteText) {
-      const q = resolveQuote(accountAlias, item.ref_msg, store);
-      quoteMsgId = q.quoteMsgId;
-      quoteText = q.quoteText;
-    }
     if (item.type === MessageItemType.TEXT && item.text_item?.text) {
       textParts.push(item.text_item.text);
     } else if (item.type === MessageItemType.VOICE && item.voice_item?.text) {

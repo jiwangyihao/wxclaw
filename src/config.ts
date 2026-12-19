@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 
-export const WXCLAW_VERSION = "0.3.0";
+export const WXCLAW_VERSION = "0.3.1";
 export const UPSTREAM_PROTOCOL_VERSION = "3.0.1";
 export const CHANNEL_VERSION = `${UPSTREAM_PROTOCOL_VERSION}/wxclaw-${WXCLAW_VERSION}`;
 export const ILINK_APP_ID = "bot";

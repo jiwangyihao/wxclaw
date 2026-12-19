@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import crypto from "node:crypto";
 import path from "node:path";
 import { ensureStateDirSync } from "./credentials.ts";
+import { resolveQuoteFromRawJson } from "../protocol/quote.ts";
 
 export type SendPriority = "normal" | "urgent";
 export type PushTokenScope = "send_text" | "send_file";
@@ -162,7 +163,11 @@ interface MessageRow {
   quote_msg_id: string | null;
   quote_text: string | null;
   created_at_ms: number;
+  quote_fallback_raw_json?: string | null;
 }
+
+const MESSAGE_SELECT_COLUMNS =
+  "seq, account_alias, ilink_bot_id, server_msg_id, client_id, direction, peer_id, msg_type, text, quote_msg_id, quote_text, created_at_ms, CASE WHEN (quote_msg_id IS NULL OR quote_text IS NULL) AND raw_json LIKE '%ref_msg%' THEN raw_json ELSE NULL END AS quote_fallback_raw_json";
 
 const SCHEMA_VERSION = 3;
 
@@ -632,21 +637,34 @@ export class WxclawStore {
 
   private hydrateMessages(rows: MessageRow[]): MessageRecord[] {
     const attMap = this.getAttachmentsForSeqs(rows.map((r) => r.seq));
-    return rows.map((r) => ({
-      seq: r.seq,
-      account: r.account_alias,
-      ilink_bot_id: r.ilink_bot_id,
-      server_msg_id: r.server_msg_id,
-      client_id: r.client_id,
-      direction: r.direction,
-      peer_id: r.peer_id,
-      msg_type: r.msg_type,
-      text: r.text,
-      quote_msg_id: r.quote_msg_id,
-      quote_text: r.quote_text,
-      created_at_ms: r.created_at_ms,
-      attachments: attMap.get(r.seq) ?? [],
-    }));
+    return rows.map((r) => {
+      let quoteMsgId = r.quote_msg_id;
+      let quoteText = r.quote_text;
+      if ((!quoteMsgId || !quoteText) && r.quote_fallback_raw_json) {
+        const resolved = resolveQuoteFromRawJson(r.quote_fallback_raw_json, (serverMsgId) =>
+          this.getMessageTextByServerId(r.account_alias, serverMsgId, r.ilink_bot_id, r.peer_id),
+        );
+        quoteMsgId = quoteMsgId ?? resolved.quoteMsgId;
+        quoteText = quoteText ?? resolved.quoteText;
+      } else if (quoteMsgId && !quoteText) {
+        quoteText = this.getMessageTextByServerId(r.account_alias, quoteMsgId, r.ilink_bot_id, r.peer_id);
+      }
+      return {
+        seq: r.seq,
+        account: r.account_alias,
+        ilink_bot_id: r.ilink_bot_id,
+        server_msg_id: r.server_msg_id,
+        client_id: r.client_id,
+        direction: r.direction,
+        peer_id: r.peer_id,
+        msg_type: r.msg_type,
+        text: r.text,
+        quote_msg_id: quoteMsgId,
+        quote_text: quoteText,
+        created_at_ms: r.created_at_ms,
+        attachments: attMap.get(r.seq) ?? [],
+      };
+    });
   }
 
   getMessageByIdOrSeq(idOrSeq: string, accountAlias?: string): MessageRecord | null {
@@ -658,7 +676,7 @@ export class WxclawStore {
       row =
         this.db
           .query<MessageRow, [string, string]>(
-            `SELECT seq, account_alias, ilink_bot_id, server_msg_id, client_id, direction, peer_id, msg_type, text, quote_msg_id, quote_text, created_at_ms
+            `SELECT ${MESSAGE_SELECT_COLUMNS}
              FROM messages WHERE account_alias = ? AND server_msg_id = ?`,
           )
           .get(accountAlias, trimmed) ?? null;
@@ -666,7 +684,7 @@ export class WxclawStore {
       row =
         this.db
           .query<MessageRow, [string]>(
-            `SELECT seq, account_alias, ilink_bot_id, server_msg_id, client_id, direction, peer_id, msg_type, text, quote_msg_id, quote_text, created_at_ms
+            `SELECT ${MESSAGE_SELECT_COLUMNS}
              FROM messages WHERE server_msg_id = ? ORDER BY seq DESC LIMIT 1`,
           )
           .get(trimmed) ?? null;
@@ -678,7 +696,7 @@ export class WxclawStore {
         row =
           this.db
             .query<MessageRow, [number]>(
-              `SELECT seq, account_alias, ilink_bot_id, server_msg_id, client_id, direction, peer_id, msg_type, text, quote_msg_id, quote_text, created_at_ms
+              `SELECT ${MESSAGE_SELECT_COLUMNS}
                FROM messages WHERE seq = ?`,
             )
             .get(seqNum) ?? null;
@@ -689,14 +707,34 @@ export class WxclawStore {
     return this.hydrateMessages([row])[0] ?? null;
   }
 
-  getMessageTextByServerId(accountAlias: string, serverMsgId: string): string | null {
-    const row = this.db
-      .query<{ text: string; msg_type: string }, [string, string]>(
-        "SELECT text, msg_type FROM messages WHERE account_alias = ? AND server_msg_id = ?",
-      )
-      .get(accountAlias, serverMsgId);
+  getMessageTextByServerId(
+    accountAlias: string,
+    serverMsgId: string,
+    ilinkBotId?: string,
+    peerId?: string,
+  ): string | null {
+    let row: { text: string; msg_type: string } | null | undefined;
+    if (ilinkBotId !== undefined && peerId !== undefined) {
+      row = this.db
+        .query<{ text: string; msg_type: string }, [string, string, string, string]>(
+          "SELECT text, msg_type FROM messages WHERE account_alias = ? AND ilink_bot_id = ? AND peer_id = ? AND server_msg_id = ? ORDER BY seq DESC LIMIT 1",
+        )
+        .get(accountAlias, ilinkBotId, peerId, serverMsgId);
+    } else if (ilinkBotId !== undefined) {
+      row = this.db
+        .query<{ text: string; msg_type: string }, [string, string, string]>(
+          "SELECT text, msg_type FROM messages WHERE account_alias = ? AND ilink_bot_id = ? AND server_msg_id = ? ORDER BY seq DESC LIMIT 1",
+        )
+        .get(accountAlias, ilinkBotId, serverMsgId);
+    } else {
+      row = this.db
+        .query<{ text: string; msg_type: string }, [string, string]>(
+          "SELECT text, msg_type FROM messages WHERE account_alias = ? AND server_msg_id = ? ORDER BY seq DESC LIMIT 1",
+        )
+        .get(accountAlias, serverMsgId);
+    }
     if (!row) return null;
-    return row.text || `[${row.msg_type}]`;
+    return row.text.trim() ? row.text : `[${row.msg_type}]`;
   }
 
   // ---- Agent Cursors & Inbox ----
@@ -792,14 +830,14 @@ export class WxclawStore {
     if (params.cursor && params.unread) {
       rows = this.db
         .query<MessageRow, Array<string | number>>(
-          `SELECT seq, account_alias, ilink_bot_id, server_msg_id, client_id, direction, peer_id, msg_type, text, quote_msg_id, quote_text, created_at_ms
+          `SELECT ${MESSAGE_SELECT_COLUMNS}
            FROM messages ${where} ORDER BY seq ASC LIMIT ?`,
         )
         .all(...args, limit);
     } else {
       rows = this.db
         .query<MessageRow, Array<string | number>>(
-          `SELECT seq, account_alias, ilink_bot_id, server_msg_id, client_id, direction, peer_id, msg_type, text, quote_msg_id, quote_text, created_at_ms
+          `SELECT ${MESSAGE_SELECT_COLUMNS}
            FROM messages ${where} ORDER BY seq DESC LIMIT ?`,
         )
         .all(...args, limit)

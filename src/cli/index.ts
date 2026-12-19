@@ -183,6 +183,8 @@ function formatMessageHuman(m: MessageRecord): string {
   ];
   if (m.quote_text) {
     lines.push(`  > quote: ${m.quote_text}`);
+  } else if (m.quote_msg_id) {
+    lines.push(`  > quote: [msg_id=${m.quote_msg_id}]`);
   }
   if (m.text) {
     lines.push(`  ${m.text}`);
